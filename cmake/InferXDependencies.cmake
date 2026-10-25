@@ -75,8 +75,8 @@ add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/fmt"
 add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/rapidfuzz"
                  "${PROJECT_BINARY_DIR}/third_party/rapidfuzz" EXCLUDE_FROM_ALL)
 
-# Boost.Asio subset + Beast: coroutine-based HTTP for the serving layer
-# (`inferx serve`). Header-only interface targets; the Boost subset's
+# Boost.Asio subset: asynchronous I/O for the serving layer
+# (`inferx serve`). Header-only interface target; the Boost subset's
 # provenance is pinned in third_party/boost/fetch.sh.
 find_package(Threads REQUIRED)
 add_library(inferx_boost INTERFACE)
@@ -84,12 +84,6 @@ target_include_directories(inferx_boost INTERFACE
   "${PROJECT_SOURCE_DIR}/third_party/boost/include")
 target_link_libraries(inferx_boost INTERFACE Threads::Threads)
 add_library(inferx::boost ALIAS inferx_boost)
-
-add_library(inferx_beast INTERFACE)
-target_include_directories(inferx_beast INTERFACE
-  "${PROJECT_SOURCE_DIR}/third_party/beast/include")
-target_link_libraries(inferx_beast INTERFACE inferx::boost)
-add_library(inferx::beast ALIAS inferx_beast)
 
 # minja: header-only Jinja subset for HuggingFace chat templates
 # (google/minja pinned at 021c2293). Used by the tokenizer subsystem's
