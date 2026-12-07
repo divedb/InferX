@@ -4,6 +4,20 @@ find_program(CARGO_EXECUTABLE cargo REQUIRED)
 find_package(Threads REQUIRED)
 set(TK_SRC "${PROJECT_SOURCE_DIR}/third_party/tokenizers-cpp")
 set(TK_CARGO_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust")
+# Upstream ignores Cargo.lock. Build a private source copy with our reviewed
+# lockfile so clean clones resolve exactly the same transitive crates without
+# modifying the submodule or depending on an ignored local lockfile.
+set(TK_RUST_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-source")
+configure_file("${TK_SRC}/rust/Cargo.toml"
+               "${TK_RUST_SOURCE_DIR}/Cargo.toml" COPYONLY)
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/Cargo.lock"
+               "${TK_RUST_SOURCE_DIR}/Cargo.lock" COPYONLY)
+file(GLOB_RECURSE TK_RUST_SOURCES CONFIGURE_DEPENDS
+     RELATIVE "${TK_SRC}/rust" "${TK_SRC}/rust/src/*")
+foreach(source IN LISTS TK_RUST_SOURCES)
+  configure_file("${TK_SRC}/rust/${source}"
+                 "${TK_RUST_SOURCE_DIR}/${source}" COPYONLY)
+endforeach()
 if(MSVC)
   set(TK_RUST_LIB "${TK_CARGO_TARGET_DIR}/release/tokenizers_c.lib")
 else()
@@ -15,10 +29,10 @@ endif()
 # Retain the release Rust profile for all CMake configurations.
 add_custom_target(tokenizers_rust
   COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${TK_CARGO_TARGET_DIR}"
-          "${CARGO_EXECUTABLE}" build --release
-          --manifest-path "${TK_SRC}/rust/Cargo.toml"
+          "${CARGO_EXECUTABLE}" build --release --locked
+          --manifest-path "${TK_RUST_SOURCE_DIR}/Cargo.toml"
   BYPRODUCTS "${TK_RUST_LIB}"
-  WORKING_DIRECTORY "${TK_SRC}/rust"
+  WORKING_DIRECTORY "${TK_RUST_SOURCE_DIR}"
   COMMENT "Building tokenizers-cpp Rust core"
   VERBATIM
 )

@@ -75,6 +75,42 @@ add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/fmt"
 add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/rapidfuzz"
                  "${PROJECT_BINARY_DIR}/third_party/rapidfuzz" EXCLUDE_FROM_ALL)
 
+# Drogon 1.9.14 (pinned checkout at third_party/drogon): HTTP transport for
+# `inferx serve` (docs/server_design.md §4). Everything except the core
+# server is compile-time excluded; trantor builds from its submodule via
+# USE_SUBMODULE.
+#
+# Drogon depends on jsoncpp throughout its API (Json::Value request/response
+# types) and finds it via find_package. Preferred source is the system
+# package (`sudo apt install libjsoncpp-dev`). Until that is installed, fall
+# back to a user-local extraction of the same apt package at
+# ~/.local/opt/jsoncpp-dev/usr (headers + cmake config; the .so symlink
+# targets the system runtime libjsoncpp.so.25).
+find_package(jsoncpp QUIET CONFIG)
+if(NOT jsoncpp_FOUND)
+  set(INFERX_JSONCPP_PREFIX "$ENV{HOME}/.local/opt/jsoncpp-dev/usr")
+  if(EXISTS "${INFERX_JSONCPP_PREFIX}/lib/x86_64-linux-gnu/cmake/jsoncpp/jsoncppConfig.cmake")
+    list(APPEND CMAKE_PREFIX_PATH "${INFERX_JSONCPP_PREFIX}")
+    message(STATUS "jsoncpp: using user-local apt extraction at ${INFERX_JSONCPP_PREFIX}; "
+                   "run `sudo apt install libjsoncpp-dev` and remove that directory "
+                   "to switch to the system package")
+  endif()
+endif()
+# libuuid is required by drogon on Linux and has no dev package installed;
+# cmake/FindUUID.cmake provides a small header-only shim instead.
+list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
+set(BUILD_CTL OFF CACHE BOOL "drogon_ctl" FORCE)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(BUILD_ORM OFF CACHE BOOL "" FORCE)
+set(BUILD_BROTLI OFF CACHE BOOL "" FORCE)
+set(BUILD_YAML_CONFIG OFF CACHE BOOL "" FORCE)
+set(USE_SUBMODULE ON CACHE BOOL "" FORCE)
+set(TRANTOR_USE_TLS "none" CACHE STRING "no TLS termination in v1" FORCE)
+set(BUILD_C-ARES OFF CACHE BOOL "" FORCE)
+add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/drogon"
+                 "${PROJECT_BINARY_DIR}/third_party/drogon" EXCLUDE_FROM_ALL)
+# Consumed as the exported alias target Drogon::Drogon.
+
 # Boost.Asio subset: asynchronous I/O for the serving layer
 # (`inferx serve`). Header-only interface target; the Boost subset's
 # provenance is pinned in third_party/boost/fetch.sh.
@@ -86,8 +122,9 @@ target_link_libraries(inferx_boost INTERFACE Threads::Threads)
 add_library(inferx::boost ALIAS inferx_boost)
 
 # minja: header-only Jinja subset for HuggingFace chat templates
-# (google/minja pinned at 021c2293). Used by the tokenizer subsystem's
-# ApplyChatTemplate; renders over nlohmann::ordered_json values.
+# (google/minja pinned at 021c2293c187789ef13d56c6cfd89c9b134fd80f).
+# Used by the tokenizer subsystem's ApplyChatTemplate; renders over
+# nlohmann::ordered_json values.
 add_library(inferx_minja INTERFACE)
 target_include_directories(inferx_minja INTERFACE
   "${PROJECT_SOURCE_DIR}/third_party/minja/include")
