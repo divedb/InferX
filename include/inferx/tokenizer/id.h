@@ -2,6 +2,7 @@
 
 namespace inferx {
 
-using TokenId = int32_t;  ///< Token ID type used by the tokenizer backend.
+/// Token ID type used by the tokenizer backend.
+using TokenId = int32_t;
 
 }

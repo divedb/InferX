@@ -1,10 +1,2 @@
-# InferX C++ formatting rules.
-# Follows the Google C++ Style Guide.
 BasedOnStyle: Google
-Language: Cpp
-Standard: Latest
-ColumnLimit: 96
-DerivePointerAlignment: false
-PointerAlignment: Left
-IncludeBlocks: Regroup
-SortIncludes: CaseSensitive
+ColumnLimit: 100
