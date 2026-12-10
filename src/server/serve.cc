@@ -72,6 +72,7 @@ Status RunServe(const ServeConfig& config) {
   engine->WaitStopped();
   AttachServerContextInstance(nullptr);
   INFERX_LOG(INFO) << "inferx serve: stopped";
+  
   return OkStatus();
 }
 
