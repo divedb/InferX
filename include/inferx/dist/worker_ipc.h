@@ -1,12 +1,12 @@
 /// \file
 /// \brief Controller <-> worker IPC: a fixed-size wire protocol over
-///        Boost.InterProcess message queues.
+///        POSIX shared-memory queues.
 ///
-/// Message queues are kernel-persistent and cross-process -- the
-/// communication primitive already vendored in third_party/boost. Every
-/// wire unit is the same size (the union of all messages), padded, so one
-/// queue carries all kinds with a kind tag in the header. V1 protocol:
-/// generate / shutdown downward, ready / token / finished upward.
+/// Queues live in named shm objects guarded by process-shared pthread
+/// primitives -- kernel-persistent and cross-process. Every wire unit is
+/// the same size (the union of all messages), padded, so one queue carries
+/// all kinds with a kind tag in the header. V1 protocol: generate /
+/// shutdown downward, ready / token / finished upward.
 
 #ifndef INFERX_DIST_WORKER_IPC_H_
 #define INFERX_DIST_WORKER_IPC_H_

@@ -44,7 +44,6 @@ inferx_add_library(
     worker_main.cc
   DEPS
     inferx::engine
-    inferx::boost
     absl::status absl::statusor absl::strings
   PRIVATE_DEPS ${CMAKE_DL_LIBS}
 )

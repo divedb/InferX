@@ -1,6 +1,6 @@
 # Model-layer unit tests. The safetensors suites are restored from the
 # loading infrastructure's own history (view = pure parser over a byte
-# buffer, reader = boost mmap over a file); the checkpoint suite covers the
+# buffer, reader = mmap over a file); the checkpoint suite covers the
 # directory-level reader; the config and registry suites are CPU-only; the
 # forward gate runs a tiny synthetic model on the GPU and compares against
 # the FP32 reference implemented in the test.

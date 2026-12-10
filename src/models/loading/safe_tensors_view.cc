@@ -1,6 +1,7 @@
 #include "inferx/models/loading/safe_tensors_view.h"
 
-#include <boost/endian/conversion.hpp>
+#include <bit>
+#include <cstring>
 #include <limits>
 #include <nlohmann/json.hpp>
 
@@ -134,8 +135,11 @@ std::expected<std::uint64_t, SafeTensorError> ParseHeaderLength(
 
   // Header length is an explicit little-endian u64, independent of host
   // byte order.
-  const std::uint64_t header_len =
-      boost::endian::load_little_u64(reinterpret_cast<const unsigned char*>(base));
+  std::uint64_t header_len = 0;
+  std::memcpy(&header_len, base, sizeof(header_len));
+  if constexpr (std::endian::native == std::endian::big) {
+    header_len = std::byteswap(header_len);
+  }
 
   if (header_len > bytes.size() - kHeaderLengthPrefixBytes) {
     return Fail(SafeTensorErrorCode::kInvalidHeaderLength, "header length exceeds buffer size");

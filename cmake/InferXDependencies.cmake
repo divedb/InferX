@@ -111,16 +111,6 @@ add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/drogon"
                  "${PROJECT_BINARY_DIR}/third_party/drogon" EXCLUDE_FROM_ALL)
 # Consumed as the exported alias target Drogon::Drogon.
 
-# Boost.Asio subset: asynchronous I/O for the serving layer
-# (`inferx serve`). Header-only interface target; the Boost subset's
-# provenance is pinned in third_party/boost/fetch.sh.
-find_package(Threads REQUIRED)
-add_library(inferx_boost INTERFACE)
-target_include_directories(inferx_boost INTERFACE
-  "${PROJECT_SOURCE_DIR}/third_party/boost/include")
-target_link_libraries(inferx_boost INTERFACE Threads::Threads)
-add_library(inferx::boost ALIAS inferx_boost)
-
 # minja: header-only Jinja subset for HuggingFace chat templates
 # (google/minja pinned at 021c2293c187789ef13d56c6cfd89c9b134fd80f).
 # Used by the tokenizer subsystem's ApplyChatTemplate; renders over

@@ -44,7 +44,6 @@ inferx_add_library(
     inferx::comm
     inferx::util
     inferx::sampling
-    inferx::boost
     nlohmann_json::nlohmann_json
     absl::flat_hash_map
     absl::span

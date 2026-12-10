@@ -1,7 +1,6 @@
 #pragma once
 
-#include <boost/interprocess/file_mapping.hpp>
-#include <boost/interprocess/mapped_region.hpp>
+#include <sys/mman.h>
 #include <cstddef>
 #include <expected>
 #include <filesystem>
@@ -10,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 #include "inferx/models/loading/safe_tensors_view.h"
 
@@ -20,9 +20,8 @@ namespace inferx {
 ///
 /// All format parsing and validation is delegated to
 /// SafeTensorsView::Parse(); this class is responsible only for the file
-/// I/O -- stat-ing the file, mapping it read-only via boost::interprocess,
-/// and keeping that mapping alive for as long as the view's pointers need
-/// it.
+/// I/O -- stat-ing the file, mapping it read-only via mmap(2), and keeping
+/// that mapping alive for as long as the view's pointers need it.
 ///
 /// Lifetime: every Tensor returned by GetTensor() borrows this reader's
 /// mapping. Do not outlive the SafeTensorReader that produced it, and do not
@@ -66,13 +65,41 @@ class SafeTensorReader {
   }
 
   /// \brief Size in bytes of the mapped file.
-  std::size_t FileSize() const noexcept { return mapped_region_.get_size(); }
+  std::size_t FileSize() const noexcept { return mapping_.size; }
 
  private:
   SafeTensorReader() = default;
 
-  boost::interprocess::file_mapping file_mapping_;
-  boost::interprocess::mapped_region mapped_region_;
+  /// \brief RAII over one read-only mmap(2) region.
+  struct Mapping {
+    void* addr = nullptr;
+    std::size_t size = 0;
+
+    Mapping() = default;
+    Mapping(void* a, std::size_t s) : addr(a), size(s) {}
+    ~Mapping() {
+      if (addr != nullptr) {
+        ::munmap(addr, size);
+      }
+    }
+    Mapping(const Mapping&) = delete;
+    Mapping& operator=(const Mapping&) = delete;
+    Mapping(Mapping&& other) noexcept
+        : addr(std::exchange(other.addr, nullptr)),
+          size(std::exchange(other.size, 0)) {}
+    Mapping& operator=(Mapping&& other) noexcept {
+      if (this != &other) {
+        if (addr != nullptr) {
+          ::munmap(addr, size);
+        }
+        addr = std::exchange(other.addr, nullptr);
+        size = std::exchange(other.size, 0);
+      }
+      return *this;
+    }
+  };
+
+  Mapping mapping_;
   SafeTensorsView view_;
 };
 
