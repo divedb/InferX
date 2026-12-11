@@ -75,16 +75,24 @@ add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/fmt"
 add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/rapidfuzz"
                  "${PROJECT_BINARY_DIR}/third_party/rapidfuzz" EXCLUDE_FROM_ALL)
 
-# Drogon 1.9.14 (pinned checkout at third_party/drogon): HTTP transport for
-# `inferx serve` (docs/server_design.md §4). Everything except the core
-# server is compile-time excluded; trantor builds from its submodule via
-# USE_SUBMODULE.
-#
-# Drogon depends on jsoncpp throughout its API (Json::Value request/response
-# types) and finds it via find_package. Preferred source is the system
-# package (`sudo apt install libjsoncpp-dev`). Until that is installed, fall
-# back to a user-local extraction of the same apt package at
-# ~/.local/opt/jsoncpp-dev/usr (headers + cmake config; the .so symlink
+# yalantinglibs (pinned checkout at third_party/yalantinglibs, main
+# 0c00b9a — the project ships no newer release tag than v0.3.0/2024-01):
+# HTTP transport for `inferx serve` via coro_http (cinatra + coro_io +
+# async_simple). Header-only; asio and async_simple are vendored inside
+# the checkout, so three include roots + pthread/dl are all it takes.
+add_library(inferx_yalantinglibs INTERFACE)
+target_include_directories(inferx_yalantinglibs INTERFACE
+  "${PROJECT_SOURCE_DIR}/third_party/yalantinglibs/include"
+  "${PROJECT_SOURCE_DIR}/third_party/yalantinglibs/include/ylt/thirdparty"
+  "${PROJECT_SOURCE_DIR}/third_party/yalantinglibs/include/ylt/standalone")
+target_link_libraries(inferx_yalantinglibs INTERFACE Threads::Threads ${CMAKE_DL_LIBS})
+add_library(inferx::yalantinglibs ALIAS inferx_yalantinglibs)
+
+# jsoncpp: Json::Value parsing/formatting in the serving stack's
+# openai_format.cc and health/metrics handlers. Preferred source is the
+# system package (`sudo apt install libjsoncpp-dev`). Until that is
+# installed, fall back to a user-local extraction of the same apt package
+# at ~/.local/opt/jsoncpp-dev/usr (headers + cmake config; the .so symlink
 # targets the system runtime libjsoncpp.so.25).
 find_package(jsoncpp QUIET CONFIG)
 if(NOT jsoncpp_FOUND)
@@ -96,20 +104,6 @@ if(NOT jsoncpp_FOUND)
                    "to switch to the system package")
   endif()
 endif()
-# libuuid is required by drogon on Linux and has no dev package installed;
-# cmake/FindUUID.cmake provides a small header-only shim instead.
-list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
-set(BUILD_CTL OFF CACHE BOOL "drogon_ctl" FORCE)
-set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(BUILD_ORM OFF CACHE BOOL "" FORCE)
-set(BUILD_BROTLI OFF CACHE BOOL "" FORCE)
-set(BUILD_YAML_CONFIG OFF CACHE BOOL "" FORCE)
-set(USE_SUBMODULE ON CACHE BOOL "" FORCE)
-set(TRANTOR_USE_TLS "none" CACHE STRING "no TLS termination in v1" FORCE)
-set(BUILD_C-ARES OFF CACHE BOOL "" FORCE)
-add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/drogon"
-                 "${PROJECT_BINARY_DIR}/third_party/drogon" EXCLUDE_FROM_ALL)
-# Consumed as the exported alias target Drogon::Drogon.
 
 # minja: header-only Jinja subset for HuggingFace chat templates
 # (google/minja pinned at 021c2293c187789ef13d56c6cfd89c9b134fd80f).

@@ -18,8 +18,8 @@ ResultPromise MakePromise() {
   return std::make_shared<std::promise<StatusOr<std::vector<TokenId>>>>();
 }
 
-TokenizeJob TextJob(std::string text, ResultPromise promise) {
-  TokenizeJob job;
+EncodeJob TextJob(std::string text, ResultPromise promise) {
+  EncodeJob job;
   job.text = std::move(text);
   job.on_done = [promise](StatusOr<std::vector<TokenId>> result) {
     promise->set_value(std::move(result));
@@ -29,8 +29,7 @@ TokenizeJob TextJob(std::string text, ResultPromise promise) {
 
 TEST(TokenizerPoolTest, EncodesTextJobs) {
   auto prompt = std::make_shared<FakeTokenizer>();
-  auto pool = TokenizerPool::CreateWithTokenizers(
-      /*prompt_instances=*/{prompt}, /*decode_instances=*/{}, /*limit=*/8);
+  auto pool = TokenizerPool::CreateForTest({prompt}, /*queue_limit=*/8);
   ASSERT_TRUE(pool.ok()) << pool.status();
 
   auto promise = MakePromise();
@@ -44,12 +43,12 @@ TEST(TokenizerPoolTest, EncodesTextJobs) {
 
 TEST(TokenizerPoolTest, ChatJobRendersTemplateWithoutSpecialTokens) {
   auto prompt = std::make_shared<FakeTokenizer>();
-  auto pool = TokenizerPool::CreateWithTokenizers({prompt}, {}, 8);
+  auto pool = TokenizerPool::CreateForTest({prompt}, 8);
   ASSERT_TRUE(pool.ok()) << pool.status();
 
   auto promise = MakePromise();
   auto future = promise->get_future();
-  TokenizeJob job;
+  EncodeJob job;
   job.messages_json = R"([{"role":"user","content":"hi"}])";
   job.on_done = [promise](StatusOr<std::vector<TokenId>> result) {
     promise->set_value(std::move(result));
@@ -72,10 +71,7 @@ TEST(TokenizerPoolTest, ChatJobRendersTemplateWithoutSpecialTokens) {
 
 TEST(TokenizerPoolTest, QueueBoundRejects) {
   auto prompt = std::make_shared<FakeTokenizer>();
-  // No gate in the fake: rely on the queue limit with a single worker —
-  // submit faster than the worker can drain by using a limit of 1 and
-  // two immediate submissions where the first occupies the worker.
-  auto pool = TokenizerPool::CreateWithTokenizers({prompt}, {}, /*limit=*/1);
+  auto pool = TokenizerPool::CreateForTest({prompt}, /*queue_limit=*/1);
   ASSERT_TRUE(pool.ok()) << pool.status();
 
   // Every submission resolves its own promise, rejection included, so
@@ -104,18 +100,35 @@ TEST(TokenizerPoolTest, QueueBoundRejects) {
   EXPECT_TRUE(second.get().ok());
 }
 
-TEST(TokenizerPoolTest, DecodeTokenizerPerIndex) {
+TEST(TokenizerPoolTest, DecodeUsesTheSharedTestInstance) {
   auto prompt = std::make_shared<FakeTokenizer>();
-  auto decode0 = std::make_shared<FakeTokenizer>();
-  auto decode1 = std::make_shared<FakeTokenizer>();
-  auto pool = TokenizerPool::CreateWithTokenizers(
-      {prompt}, std::vector<std::shared_ptr<Tokenizer>>{decode0, decode1}, 8);
+  auto pool = TokenizerPool::CreateForTest({prompt}, 8);
   ASSERT_TRUE(pool.ok()) << pool.status();
-  EXPECT_EQ((*pool)->DecodeTokenizer(0).get(), decode0.get());
-  EXPECT_EQ((*pool)->DecodeTokenizer(1).get(), decode1.get());
-  // Out-of-range and zero-instance pools fall back to the primary.
-  EXPECT_EQ((*pool)->DecodeTokenizer(9).get(), prompt.get());
-  EXPECT_TRUE((*pool)->ModelMaxLength().has_value());
+
+  // CreateForTest hands every thread the same decode instance.
+  auto tokenizer = (*pool)->DecodeTokenizerForCurrentThread();
+  ASSERT_TRUE(tokenizer.ok()) << tokenizer.status();
+  EXPECT_EQ(tokenizer->get(), prompt.get());
+  // Repeated calls return the cached instance.
+  auto again = (*pool)->DecodeTokenizerForCurrentThread();
+  ASSERT_TRUE(again.ok()) << again.status();
+  EXPECT_EQ(again->get(), prompt.get());
+
+  const std::vector<TokenId> ids{97, 98};  // bytes 'a', 'b'.
+  EXPECT_EQ((*tokenizer)->Decode(ids), "ab");
+}
+
+TEST(TokenizerPoolTest, VocabInfoFromPrimary) {
+  auto prompt = std::make_shared<FakeTokenizer>();
+  prompt->SetEos(7);
+  auto pool = TokenizerPool::CreateForTest({prompt}, 8);
+  ASSERT_TRUE(pool.ok()) << pool.status();
+
+  const VocabInfo vocab = (*pool)->vocab_info();
+  EXPECT_EQ(vocab.max_token_id, prompt->MaxTokenId());
+  ASSERT_TRUE(vocab.eos_token_id.has_value());
+  EXPECT_EQ(*vocab.eos_token_id, TokenId{7});
+  EXPECT_EQ(vocab.model_max_len, 8192);
 }
 
 }  // namespace

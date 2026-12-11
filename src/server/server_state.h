@@ -1,0 +1,71 @@
+#ifndef INFERX_SERVER_SERVER_STATE_H_
+#define INFERX_SERVER_SERVER_STATE_H_
+
+#include <atomic>
+#include <cstddef>
+
+namespace inferx::server {
+
+/// \brief The cross-request serving state shared by the HTTP layer:
+///        the in-flight request count (admission + drain accounting)
+///        and the drain phase (docs/server_design.md §12.2).
+///
+/// Threading: all methods are thread-safe. Admission runs on the
+/// coro_http IO threads; BeginDrain() is called from the shutdown path
+/// (signal thread, engine failure hook, admin endpoint).
+class ServerState {
+ public:
+  /// \param max_inflight_requests Admission cap for gated (inference)
+  ///                              requests; the ServerConfig field of
+  ///                              the same name.
+  explicit ServerState(std::size_t max_inflight_requests);
+
+  ServerState(const ServerState&) = delete;
+  ServerState& operator=(const ServerState&) = delete;
+
+  /// \brief Drain-aware admission for gated requests: fails while
+  ///        draining, otherwise claims one slot against the cap.
+  bool Admit();
+
+  /// \brief Transitions to draining (one-way for the lifetime of the
+  ///        server): new requests are rejected, in-flight coroutines
+  ///        keep running to completion.
+  void BeginDrain();
+
+  bool draining() const;
+
+  /// \brief Requests currently in flight (gated and ungated).
+  std::size_t inflight() const;
+
+  /// \brief RAII slot holder. Gated guards enforce the admission cap
+  ///        (inference endpoints); ungated guards only track the
+  ///        request for draining (tokenize/detokenize-style work).
+  class Guard {
+   public:
+    /// \param state Shared serving state.
+    /// \param gated Enforce max_inflight_requests (inference
+    ///              endpoints). Ungated guards only track the request
+    ///              for draining.
+    Guard(ServerState& state, bool gated);
+
+    ~Guard();  // Releases the slot when admitted.
+
+    Guard(const Guard&) = delete;
+    Guard& operator=(const Guard&) = delete;
+
+    bool admitted() const { return admitted_; }
+
+   private:
+    ServerState& state_;
+    bool admitted_ = false;
+  };
+
+ private:
+  const std::size_t max_inflight_requests_;
+  std::atomic<std::size_t> inflight_{0};
+  std::atomic<bool> draining_{false};
+};
+
+}  // namespace inferx::server
+
+#endif  // INFERX_SERVER_SERVER_STATE_H_

@@ -1,36 +1,73 @@
 #ifndef INFERX_SERVER_HTTP_HTTP_SERVER_H_
 #define INFERX_SERVER_HTTP_HTTP_SERVER_H_
 
+#include <memory>
+#include <utility>
+
+#include "inferx/config/server_config.h"
 #include "inferx/core/status.h"
 
 namespace inferx::server {
 
-class ServerContext;
+class ServerState;
 
 namespace http {
 
-/// \brief Configures and runs the Drogon application
-///        (docs/server_design.md §5.7, §8). Owns nothing; borrows the
-///        ServerContext for the process lifetime.
-class HttpServer {
- public:
-  /// \brief Applies ServerConfig to drogon::app() (§4.8 mapping),
-  ///        registers the auth filter, controllers, connection callback,
-  ///        and signal handlers. Idempotent; called before Run().
-  static Status Configure(ServerContext& context);
-
-  /// \brief Blocks in drogon::app().run() until quit(); returns
-  ///        afterwards. Signals drive BeginShutdown, which calls quit()
-  ///        last.
-  static void Run();
-
-  /// \brief Begins the shutdown sequence (§8.2 diagram D6). Thread-safe;
-  ///        idempotent. Called from signal handlers, the engine-failure
-  ///        hook, and tests.
-  static void BeginShutdown(ServerContext& context);
-};
+class Router;
 
 }  // namespace inferx::server::http
 }  // namespace inferx::server
+
+namespace inferx::server::http {
+
+/// \brief The OpenAI-compatible HTTP frontend (coro_http /
+///        yalantinglibs underneath): transport only.
+///
+/// Usage:
+/// \code
+///   HttpServer server(std::move(server_config), std::move(router), state);
+///   server.Run();   // blocks until shutdown drains and quits
+/// \endcode
+///
+/// The constructor wires transport configuration and mounts the
+/// Router's route table (bearer auth on entries that ask for it).
+/// Run() installs the SIGTERM/SIGINT handlers (both trigger a graceful
+/// drain) and blocks in the coro_http server's accept loop.
+/// RequestShutdown() is the external drain trigger (engine failure
+/// hook, admin endpoint).
+///
+/// Implementation detail is fully hidden (pimpl): this header — and
+/// anything that includes it — sees no coro_http/asio types.
+class HttpServer {
+ public:
+  /// \brief Wires the frontend.
+  ///
+  /// \param config Transport, auth, limits, and timeouts.
+  /// \param router The route table to mount (moved in).
+  /// \param state  Shared serving state (drain phase, in-flight
+  ///               accounting); must outlive the server — admission
+  ///               and drain coordination run through it.
+  HttpServer(ServerConfig config, Router router, ServerState& state);
+
+  ~HttpServer();
+
+  HttpServer(const HttpServer&) = delete;
+  HttpServer& operator=(const HttpServer&) = delete;
+
+  /// \brief Installs signal handlers and serves until shutdown. Returns
+  ///        the construction/validation error without starting if the
+  ///        configuration was rejected.
+  [[nodiscard]] Status Run();
+
+  /// \brief Thread-safe, idempotent. Rejects new work, waits (up to
+  ///        drain_timeout) for in-flight requests, then quits the loop.
+  void RequestShutdown();
+
+ private:
+  class Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace inferx::server::http
 
 #endif  // INFERX_SERVER_HTTP_HTTP_SERVER_H_

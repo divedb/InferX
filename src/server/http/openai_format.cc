@@ -1,12 +1,12 @@
-#include "server/openai_protocol.h"
+#include "http/openai_format.h"
 
 #include <algorithm>
+#include <cmath>
 #include <ctime>
+#include <limits>
 #include <utility>
 
-#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
 #include "json/json.h"
 #include "inferx/engine/request_types.h"
 
@@ -37,11 +37,10 @@ std::string DumpJson(const Json::Value& value) {
   Json::StreamWriterBuilder builder;
   builder["commentStyle"] = "None";
   builder["indentation"] = "";
-  builder["emitUTF8"] = true;  // Raw UTF-8 in SSE frames.
+  builder["emitUTF8"] = true;
   return Json::writeString(builder, value);
 }
 
-/// \brief Shared unknown/unsupported key screening.
 Status CheckKeys(const Json::Value& root,
                  std::initializer_list<const char*> known,
                  std::initializer_list<const char*> unsupported) {
@@ -113,8 +112,6 @@ Status ReadString(const Json::Value& root, const char* key, std::string* out) {
   return OkStatus();
 }
 
-/// \brief Reads the `stop` field: strings classify into stop_strings,
-///        integers into stop_token_ids (vLLM-style mixed list accepted).
 Status ReadStop(const Json::Value& root, std::vector<std::string>* strings,
                 std::vector<std::int32_t>* ids) {
   if (!root.isMember("stop")) return OkStatus();
@@ -180,11 +177,11 @@ void ReadStreamOptions(const Json::Value& root, StreamOptions* out) {
   }
 }
 
-/// \brief Applies the sampling fields shared by both endpoints.
 template <typename Request>
 Status ApplySamplingFields(const Json::Value& root, Request* request) {
   if (root.isMember("temperature")) {
-    INFERX_ASSIGN_OR_RETURN(request->temperature, ReadFloat(root, "temperature"));
+    INFERX_ASSIGN_OR_RETURN(request->temperature,
+                            ReadFloat(root, "temperature"));
   }
   if (root.isMember("top_p")) {
     INFERX_ASSIGN_OR_RETURN(request->top_p, ReadFloat(root, "top_p"));
@@ -213,23 +210,25 @@ Status ApplySamplingFields(const Json::Value& root, Request* request) {
         "exclusive");
   }
   if (root.isMember("max_tokens")) {
-    INFERX_ASSIGN_OR_RETURN(request->max_tokens, ReadUInt32(root, "max_tokens"));
-  } else if (root.isMember("max_completion_tokens")) {
+    INFERX_ASSIGN_OR_RETURN(request->max_tokens,
+                            ReadUInt32(root, "max_tokens"));
+  }
+  if (root.isMember("max_completion_tokens")) {
     INFERX_ASSIGN_OR_RETURN(request->max_tokens,
                             ReadUInt32(root, "max_completion_tokens"));
   }
   if (root.isMember("min_tokens")) {
-    INFERX_ASSIGN_OR_RETURN(request->min_tokens, ReadUInt32(root, "min_tokens"));
+    INFERX_ASSIGN_OR_RETURN(request->min_tokens,
+                            ReadUInt32(root, "min_tokens"));
   }
   if (root.isMember("seed")) {
-    const Json::Value& value = root["seed"];
-    if (!value.isIntegral()) {
-      return InvalidArgumentError("field 'seed' must be an integer");
-    }
-    request->seed = static_cast<std::uint64_t>(value.asInt64());
+    INFERX_ASSIGN_OR_RETURN(auto seed_val, ReadInt64(root, "seed"));
+    request->seed = static_cast<std::uint64_t>(seed_val);
   }
   if (root.isMember("ignore_eos")) {
-    INFERX_RETURN_IF_ERROR(ReadBool(root, "ignore_eos", &request->ignore_eos.emplace()));
+    bool val = false;
+    INFERX_RETURN_IF_ERROR(ReadBool(root, "ignore_eos", &val));
+    request->ignore_eos = val;
   }
   INFERX_RETURN_IF_ERROR(ReadStop(root, &request->stop_strings,
                                   &request->stop_token_ids));
@@ -258,8 +257,6 @@ Status ApplySamplingFields(const Json::Value& root, Request* request) {
   return OkStatus();
 }
 
-/// \brief Concatenates a message's content: a plain string or an array of
-///        {"type":"text"} parts (any other part type is rejected).
 StatusOr<std::string> ReadMessageContent(const Json::Value& content) {
   if (content.isString()) return content.asString();
   if (!content.isArray()) {
@@ -279,28 +276,13 @@ StatusOr<std::string> ReadMessageContent(const Json::Value& content) {
   return text;
 }
 
-std::string FinishReasonString(FinishReason reason) {
-  switch (reason) {
-    case FinishReason::kStopped:
-      return "stop";
-    case FinishReason::kLengthCapped:
-      return "length";
-    case FinishReason::kAborted:
-    case FinishReason::kError:
-      return "stop";
-  }
-  return "stop";
-}
-
-/// \brief Validates token ids against the vocabulary range.
 Status ValidateTokenIds(const std::vector<std::int32_t>& ids,
-                        const std::string& field, const Tokenizer& tokenizer) {
-  const TokenId max_id = tokenizer.MaxTokenId();
+                        const std::string& field, TokenId max_token_id) {
   for (const std::int32_t id : ids) {
-    if (id < 0 || id > max_id) {
+    if (id < 0 || id > max_token_id) {
       return InvalidArgumentError("field '", field, "' contains token id ",
                                   id, " outside the vocabulary [0, ",
-                                  max_id, "]");
+                                  max_token_id, "]");
     }
   }
   return OkStatus();
@@ -309,7 +291,7 @@ Status ValidateTokenIds(const std::vector<std::int32_t>& ids,
 template <typename Request>
 Status BuildSamplingParamsImpl(const Request& request,
                                const sampling::SamplingParams& defaults,
-                               const Tokenizer& tokenizer,
+                               TokenId max_token_id,
                                std::uint32_t fallback_max_tokens,
                                sampling::SamplingParams* out) {
   *out = defaults;
@@ -322,15 +304,17 @@ Status BuildSamplingParamsImpl(const Request& request,
     out->top_k = static_cast<std::uint32_t>(*request.top_k);
   }
   if (request.min_p) out->min_p = *request.min_p;
-  if (request.repetition_penalty) out->repetition_penalty = *request.repetition_penalty;
-  if (request.presence_penalty) out->presence_penalty = *request.presence_penalty;
-  if (request.frequency_penalty) out->frequency_penalty = *request.frequency_penalty;
+  if (request.repetition_penalty)
+    out->repetition_penalty = *request.repetition_penalty;
+  if (request.presence_penalty)
+    out->presence_penalty = *request.presence_penalty;
+  if (request.frequency_penalty)
+    out->frequency_penalty = *request.frequency_penalty;
   if (request.max_tokens) out->max_tokens = *request.max_tokens;
   if (out->max_tokens == 0) out->max_tokens = fallback_max_tokens;
   if (request.min_tokens) out->min_tokens = *request.min_tokens;
   if (request.seed) out->seed = *request.seed;
   if (request.ignore_eos) out->ignore_eos = *request.ignore_eos;
-  // Request stops add to (do not replace) the serving defaults' stops.
   for (const auto& stop : request.stop_strings) {
     out->stop_strings.push_back(stop);
   }
@@ -340,12 +324,11 @@ Status BuildSamplingParamsImpl(const Request& request,
   if (request.logit_bias) out->logit_bias = *request.logit_bias;
 
   INFERX_RETURN_IF_ERROR(
-      ValidateTokenIds(out->stop_token_ids, "stop", tokenizer));
+      ValidateTokenIds(out->stop_token_ids, "stop", max_token_id));
   for (const auto& [id, bias] : out->logit_bias) {
-    const TokenId max_id = tokenizer.MaxTokenId();
-    if (id < 0 || id > max_id) {
+    if (id < 0 || id > max_token_id) {
       return InvalidArgumentError("field 'logit_bias' contains token id ", id,
-                                  " outside the vocabulary [0, ", max_id,
+                                  " outside the vocabulary [0, ", max_token_id,
                                   "]");
     }
     if (!(bias == -std::numeric_limits<float>::infinity()) &&
@@ -363,7 +346,7 @@ Status BuildSamplingParamsImpl(const Request& request,
 // ---------------------------------------------------------------------------
 // Parsing.
 
-StatusOr<ChatCompletionRequest> ParseChatCompletion(std::string_view body) {
+StatusOr<ChatCompletionRpc> ParseChatCompletion(std::string_view body) {
   INFERX_ASSIGN_OR_RETURN(Json::Value root, ParseBody(body));
   INFERX_RETURN_IF_ERROR(CheckKeys(
       root,
@@ -375,7 +358,7 @@ StatusOr<ChatCompletionRequest> ParseChatCompletion(std::string_view body) {
       {"logprobs", "top_logprobs", "n", "echo", "suffix", "best_of",
        "function_call", "functions"}));
 
-  ChatCompletionRequest request;
+  ChatCompletionRpc request;
   if (root.isMember("model")) {
     INFERX_RETURN_IF_ERROR(ReadString(root, "model", &request.model));
   }
@@ -400,8 +383,6 @@ StatusOr<ChatCompletionRequest> ParseChatCompletion(std::string_view body) {
   if (request.messages.empty()) {
     return InvalidArgumentError("field 'messages' must not be empty");
   }
-  // Keep the exact array (including template-relevant fields like name or
-  // tool_call_id) for the chat-template renderer.
   request.messages_json = DumpJson(root["messages"]);
   if (root.isMember("tools")) {
     if (!root["tools"].isArray()) {
@@ -416,7 +397,7 @@ StatusOr<ChatCompletionRequest> ParseChatCompletion(std::string_view body) {
   return request;
 }
 
-StatusOr<CompletionRequest> ParseCompletion(std::string_view body) {
+StatusOr<TextCompletionRpc> ParseTextCompletion(std::string_view body) {
   INFERX_ASSIGN_OR_RETURN(Json::Value root, ParseBody(body));
   INFERX_RETURN_IF_ERROR(CheckKeys(
       root,
@@ -427,7 +408,7 @@ StatusOr<CompletionRequest> ParseCompletion(std::string_view body) {
        "stream_options", "user"},
       {"logprobs", "top_logprobs", "n", "echo", "suffix", "best_of"}));
 
-  CompletionRequest request;
+  TextCompletionRpc request;
   if (root.isMember("model")) {
     INFERX_RETURN_IF_ERROR(ReadString(root, "model", &request.model));
   }
@@ -449,29 +430,169 @@ StatusOr<CompletionRequest> ParseCompletion(std::string_view body) {
   return request;
 }
 
-// ---------------------------------------------------------------------------
-// Serialization.
+StatusOr<TokenizeRpc> ParseTokenizeRequest(std::string_view body) {
+  INFERX_ASSIGN_OR_RETURN(Json::Value root, ParseBody(body));
+  INFERX_RETURN_IF_ERROR(CheckKeys(
+      root, {"text", "messages", "add_special_tokens", "model"}, {}));
 
-std::string ToJson(const ChatCompletionResponse& response) {
+  TokenizeRpc request;
+  if (root.isMember("model")) {
+    INFERX_RETURN_IF_ERROR(ReadString(root, "model", &request.model));
+  }
+  const bool has_text = root.isMember("text");
+  const bool has_messages = root.isMember("messages");
+  if (!has_text && !has_messages) {
+    return InvalidArgumentError(
+        "either 'text' or 'messages' is required");
+  }
+  if (has_text && has_messages) {
+    return InvalidArgumentError(
+        "'text' and 'messages' are mutually exclusive");
+  }
+  if (has_text) {
+    INFERX_RETURN_IF_ERROR(ReadString(root, "text", &request.text));
+  }
+  if (has_messages) {
+    if (!root["messages"].isArray()) {
+      return InvalidArgumentError("field 'messages' must be an array");
+    }
+    request.messages_json = DumpJson(root["messages"]);
+  }
+  if (root.isMember("add_special_tokens")) {
+    INFERX_RETURN_IF_ERROR(
+        ReadBool(root, "add_special_tokens", &request.add_special_tokens));
+  }
+  return request;
+}
+
+StatusOr<DetokenizeRpc> ParseDetokenizeRequest(std::string_view body) {
+  INFERX_ASSIGN_OR_RETURN(Json::Value root, ParseBody(body));
+  INFERX_RETURN_IF_ERROR(CheckKeys(root, {"tokens", "model"}, {}));
+
+  DetokenizeRpc request;
+  if (root.isMember("model")) {
+    INFERX_RETURN_IF_ERROR(ReadString(root, "model", &request.model));
+  }
+  if (!root.isMember("tokens") || !root["tokens"].isArray()) {
+    return InvalidArgumentError(
+        "field 'tokens' is required and must be an array");
+  }
+  for (const auto& item : root["tokens"]) {
+    if (!item.isIntegral()) {
+      return InvalidArgumentError(
+          "field 'tokens' entries must be integers");
+    }
+    request.tokens.push_back(static_cast<TokenId>(item.asInt()));
+  }
+  return request;
+}
+
+StatusOr<EmbeddingRpc> ParseEmbeddingRequest(std::string_view body) {
+  INFERX_ASSIGN_OR_RETURN(Json::Value root, ParseBody(body));
+  INFERX_RETURN_IF_ERROR(CheckKeys(root, {"input", "model"}, {}));
+
+  EmbeddingRpc request;
+  if (root.isMember("model")) {
+    INFERX_RETURN_IF_ERROR(ReadString(root, "model", &request.model));
+  }
+  if (!root.isMember("input")) {
+    return InvalidArgumentError("field 'input' is required");
+  }
+  const Json::Value& input = root["input"];
+  if (input.isString()) {
+    request.input = input.asString();
+  } else {
+    return InvalidArgumentError(
+        "field 'input' must be a string (batched arrays are not supported)");
+  }
+  return request;
+}
+
+// ---------------------------------------------------------------------------
+// Formatting — full responses.
+
+std::string FormatChatResponse(const CompletionResult& result,
+                               const RequestMeta& meta) {
   Json::Value choice;
   choice["index"] = 0;
   Json::Value message;
   message["role"] = "assistant";
-  message["content"] = response.content;
+  message["content"] = result.text;
   choice["message"] = message;
-  choice["finish_reason"] = response.finish_reason;
+  choice["finish_reason"] = FinishReasonString(result.reason);
 
   Json::Value root;
-  root["id"] = response.id;
+  root["id"] = meta.id;
   root["object"] = "chat.completion";
-  root["created"] = static_cast<Json::Int64>(response.created);
-  root["model"] = response.model;
+  root["created"] = static_cast<Json::Int64>(meta.created);
+  root["model"] = meta.model;
   root["choices"].append(choice);
-  root["usage"]["prompt_tokens"] = response.usage.prompt_tokens;
-  root["usage"]["completion_tokens"] = response.usage.completion_tokens;
-  root["usage"]["total_tokens"] = response.usage.total_tokens;
+  root["usage"]["prompt_tokens"] = result.prompt_tokens;
+  root["usage"]["completion_tokens"] = result.completion_tokens;
+  root["usage"]["total_tokens"] = result.prompt_tokens +
+                                  result.completion_tokens;
   return DumpJson(root);
 }
+
+std::string FormatCompletionResponse(const CompletionResult& result,
+                                     const RequestMeta& meta) {
+  Json::Value choice;
+  choice["index"] = 0;
+  choice["text"] = result.text;
+  choice["finish_reason"] = FinishReasonString(result.reason);
+
+  Json::Value root;
+  root["id"] = meta.id;
+  root["object"] = "text_completion";
+  root["created"] = static_cast<Json::Int64>(meta.created);
+  root["model"] = meta.model;
+  root["choices"].append(choice);
+  root["usage"]["prompt_tokens"] = result.prompt_tokens;
+  root["usage"]["completion_tokens"] = result.completion_tokens;
+  root["usage"]["total_tokens"] = result.prompt_tokens +
+                                  result.completion_tokens;
+  return DumpJson(root);
+}
+
+std::string FormatTokenizeResponse(const TokenizeResult& result) {
+  Json::Value root;
+  Json::Value tokens(Json::arrayValue);
+  for (const TokenId id : result.tokens) {
+    tokens.append(static_cast<Json::Int>(id));
+  }
+  root["tokens"] = tokens;
+  root["count"] = result.count;
+  return DumpJson(root);
+}
+
+std::string FormatDetokenizeResponse(const DetokenizeResult& result) {
+  Json::Value root;
+  root["text"] = result.text;
+  return DumpJson(root);
+}
+
+std::string FormatEmbeddingResponse(const EmbeddingResult& result,
+                                    const RequestMeta& meta) {
+  Json::Value embedding(Json::arrayValue);
+  for (float v : result.embedding) {
+    embedding.append(v);
+  }
+  Json::Value data;
+  data["object"] = "embedding";
+  data["embedding"] = embedding;
+  data["index"] = 0;
+
+  Json::Value root;
+  root["object"] = "list";
+  root["data"].append(data);
+  root["model"] = meta.model;
+  root["usage"]["prompt_tokens"] = result.prompt_tokens;
+  root["usage"]["total_tokens"] = result.prompt_tokens;
+  return DumpJson(root);
+}
+
+// ---------------------------------------------------------------------------
+// Formatting — SSE chunk payloads.
 
 std::string ToJson(const ChatChunk& chunk) {
   Json::Value root;
@@ -503,23 +624,6 @@ std::string ToJson(const ChatChunk& chunk) {
   return DumpJson(root);
 }
 
-std::string ToJson(const CompletionResponse& response) {
-  Json::Value choice;
-  choice["index"] = 0;
-  choice["text"] = response.text;
-  choice["finish_reason"] = response.finish_reason;
-  Json::Value root;
-  root["id"] = response.id;
-  root["object"] = "text_completion";
-  root["created"] = static_cast<Json::Int64>(response.created);
-  root["model"] = response.model;
-  root["choices"].append(choice);
-  root["usage"]["prompt_tokens"] = response.usage.prompt_tokens;
-  root["usage"]["completion_tokens"] = response.usage.completion_tokens;
-  root["usage"]["total_tokens"] = response.usage.total_tokens;
-  return DumpJson(root);
-}
-
 std::string ToJson(const CompletionChunk& chunk) {
   Json::Value root;
   root["id"] = chunk.id;
@@ -546,6 +650,9 @@ std::string ToJson(const CompletionChunk& chunk) {
   return DumpJson(root);
 }
 
+// ---------------------------------------------------------------------------
+// Other formatting.
+
 std::string ModelsJson(const std::string& served_model_name,
                        std::int64_t created) {
   Json::Value model;
@@ -564,31 +671,43 @@ std::string ErrorBody(std::string_view message, std::string_view type,
   Json::Value error;
   error["message"] = std::string(message);
   error["type"] = std::string(type);
-  error["param"] = param.empty() ? Json::Value() : Json::Value(std::string(param));
-  error["code"] = code.empty() ? Json::Value() : Json::Value(std::string(code));
+  error["param"] = param.empty() ? Json::Value()
+                                 : Json::Value(std::string(param));
+  error["code"] = code.empty() ? Json::Value()
+                               : Json::Value(std::string(code));
   Json::Value root;
   root["error"] = error;
   return DumpJson(root);
 }
 
+std::string FinishReasonString(FinishReason reason) {
+  switch (reason) {
+    case FinishReason::kStopped: return "stop";
+    case FinishReason::kLengthCapped: return "length";
+    case FinishReason::kAborted:
+    case FinishReason::kError: return "stop";
+  }
+  return "stop";
+}
+
 // ---------------------------------------------------------------------------
 // Sampling assembly.
 
-Status BuildSamplingParams(const ChatCompletionRequest& request,
+Status BuildSamplingParams(const ChatCompletionRpc& request,
                            const sampling::SamplingParams& defaults,
-                           const Tokenizer& tokenizer,
+                           TokenId max_token_id,
                            std::uint32_t fallback_max_tokens,
                            sampling::SamplingParams* out) {
-  return BuildSamplingParamsImpl(request, defaults, tokenizer,
+  return BuildSamplingParamsImpl(request, defaults, max_token_id,
                                  fallback_max_tokens, out);
 }
 
-Status BuildSamplingParams(const CompletionRequest& request,
+Status BuildSamplingParams(const TextCompletionRpc& request,
                            const sampling::SamplingParams& defaults,
-                           const Tokenizer& tokenizer,
+                           TokenId max_token_id,
                            std::uint32_t fallback_max_tokens,
                            sampling::SamplingParams* out) {
-  return BuildSamplingParamsImpl(request, defaults, tokenizer,
+  return BuildSamplingParamsImpl(request, defaults, max_token_id,
                                  fallback_max_tokens, out);
 }
 
