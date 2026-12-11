@@ -335,7 +335,7 @@ for (;;) {
 | --- | --- | --- | --- |
 | 0 | 基线验证与提交：构建 + 全量 ctest + 失败定性 | 护栏 | ~0 行 |
 | 1 | EngineCore 真身：engine 线程 + 命令队列 + OutputProcessor | P0-1 | ~600 行新代码 |
-| 2 | worker_main 死锁修复 + IPC 路径降级 | P0-2 / P0-3 / P0-4 | ~150 行 |
+| 2 | 删除多进程 IPC worker 路径 | P0-2 / P0-3 / P0-4 | −738 行 |
 | 3 | MoE 设备侧 dispatch + grouped GEMM | P1-5（前半） | ~400 行 |
 | 4 | 常驻 rank 线程 + event 采样回读 + 去 O(n²) 拷贝 | P1-5（后半）/ P1-6 / P2-10 | ~300 行 |
 | 5 | StreamDetokenizer + max_pending_tokens 背压 | P1-8 | ~250 行 |
@@ -346,7 +346,7 @@ for (;;) {
 ```mermaid
 graph LR
     S0[Step0 基线与提交] --> S1[Step1 EngineCore真身]
-    S1 --> S2[Step2 IPC降级]
+    S1 --> S2[Step2 删除IPC]
     S1 --> S3[Step3 MoE设备侧]
     S1 --> S4[Step4 rank线程+event回读]
     S3 --> S6[Step6 CUDA graph]
@@ -506,29 +506,53 @@ outputs_.FailAll(fatal_status);   // 异常退出兜底
 
 ---
 
-### 5.3 Step 2 — worker_main 死锁修复 + IPC 路径降级
+### 5.3 Step 2 — 删除多进程 IPC worker 路径（已完成 2026-12-11）
 
-**解决**：P0-2 / P0-3 / P0-4。
+**解决**：P0-2 / P0-3 / P0-4（三者随代码删除一并消失）。
 
-**修改**：
+**决策**：原计划二选一（A 降级为单卡隔离模式 / B 补齐多进程
+TP）。实施时依赖核查显示 IPC 三件套（`worker_ipc` / `worker_launch` /
+`worker_main`）**没有任何活代码调用者**——没有 CLI 子命令、没有测试、
+没有 app，唯一引用是一个不参与编译的历史 benchmark patch；其引擎
+循环职责已被 Step 1 的 `EngineLoop` + `OutputProcessor` 取代（并带着
+P0-3 死锁与 P0-4 命令瓜分缺陷）。因此选择了比 A 更激进的方案：
+**直接删除**。
 
-- `src/dist/worker_main.cc` 103–148 行循环重排：
-  `PopFinished` 移出 `if (plan->scheduled.empty()) continue;` 的短路
-  ——空步也轮询 finished（与 5.1 的 engine 循环同构）；
-- `LiveRequest` 的 computed/emitted 记账与 OutputProcessor 职责重复，
-  服务路径删除（隔离模式若保留则同步修）。
+**删除范围**：
 
-**IPC TP 路径二选一**（决策点，建议 A）：
+```
+include/inferx/dist/worker_ipc.h      src/dist/worker_ipc.cc
+include/inferx/dist/worker_launch.h   src/dist/worker_launch.cc
+include/inferx/dist/worker_main.h     src/dist/worker_main.cc
+src/dist/CMakeLists.txt 的 inferx::dist target
+```
 
-- **A（推荐）**：降级为"单卡隔离模式"——`worker_launch` 仅在显式
-  `--isolation` 时使用；world>1 直接 `InvalidArgumentError` 拒绝
-  （现状本来就会随机瓜分命令 → NCCL 死锁，拒绝是诚实行为）；
-- B（若保留多进程 TP）：`MakeIpcChannelNames(session, rank)` 每 rank 一对
-  通道；`WireMessage` 增设采样参数 + 变长 prompt（分片传输）；token 按
-  批 `kTokens`；`TryReceive` 轮询换 condvar 唤醒。
+**链接清理**：`comm_test` 的 DEPS `inferx::dist → inferx::comm`
+（其实际测试对象）；`tensor_parallel_test` 移除 `inferx::dist`
+（`loopback_comm` 经 `inferx::engine` 传递依赖可达）。
 
-**验证**：world>1 拒绝路径单测；worker_main 既有依赖方（测试/benchmark
-patch）回归。
+**保留**（TP 数据面，与 IPC 无关，勿混淆）：`comm` 库
+（`loopback_comm` / `nccl_comm`）、`topology`、`shard`、
+`parallel_context`——被 `ModelRunner`/`NcclWorld` 与模型层真实使用。
+
+**验证**：全量 `ctest -j8`——**48 / 52 通过**，失败集合与 Step 0 基线
+完全一致（4 个已立案问题），零新增失败。
+
+**计划外修复（测试基建）**：删除改变了 ctest 并行调度时序，暴露出一个
+既有隐患——单 GPU 上多个 GPU 测试并行争抢（`sampling_test` 在 `-j8`
+下与 `qwen3_forward_test` 等撞车，单独跑稳定全绿；它其实是用 GPU 的
+测试却没带 GPU 标志）。修复：`inferx_add_test` 的 `GPU` 选项现在同时
+设置 CTest `RESOURCE_LOCK gpu`（GPU 测试彼此串行，CPU 测试保持并行），
+并给 `sampling_test` 补上缺失的 `GPU` 标志。
+
+**未丢失的能力**：进程隔离/跨节点需求本就应走
+`InferenceService`/`RequestStream` 的进程边界（HTTP 层只见接口），
+届时用真 RPC 重建，而非这个单节点 shm 队列（其 wire 协议——
+greedy-only、512 token 上限、每 token 一条消息——反正等于重写）。
+
+**状态收口**：P0-2 的第 4 份状态拷贝（`LiveRequest`）随代码消失，
+请求进度状态回到目标形态——Scheduler 的 `Request` 唯一真相 +
+`InputBatch` / CacheManager 两个声明式镜像（§4.2 决策 2 达成）。
 
 ---
 

@@ -178,9 +178,16 @@ function(inferx_add_test)
   if(INFERX_TEST_LABELS)
     list(APPEND _properties LABELS ${INFERX_TEST_LABELS})
   endif()
-  if(INFERX_TEST_GPU AND EXISTS "/usr/lib/wsl/lib/libcuda.so.1")
-    # WSL2 ships two libcuda copies; only the WSL one can see the GPU.
-    list(APPEND _properties ENVIRONMENT "LD_LIBRARY_PATH=/usr/lib/wsl/lib")
+  if(INFERX_TEST_GPU)
+    # One GPU: GPU tests must not run concurrently (context creation,
+    # memory carve-out, and kernel execution collide; seen as flaky
+    # sampling_test failures under ctest -j8). RESOURCE_LOCK serializes
+    # them among themselves while CPU tests stay parallel.
+    list(APPEND _properties RESOURCE_LOCK "gpu")
+    if(EXISTS "/usr/lib/wsl/lib/libcuda.so.1")
+      # WSL2 ships two libcuda copies; only the WSL one can see the GPU.
+      list(APPEND _properties ENVIRONMENT "LD_LIBRARY_PATH=/usr/lib/wsl/lib")
+    endif()
   endif()
   if(_properties)
     set_tests_properties(${INFERX_TEST_NAME} PROPERTIES ${_properties})

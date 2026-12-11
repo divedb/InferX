@@ -2,7 +2,7 @@
 inferx_add_test(
   NAME comm_test
   SRCS comm_test.cc
-  DEPS inferx::dist
+  DEPS inferx::comm
   TIMEOUT 30
   LABELS unit
   GPU

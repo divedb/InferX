@@ -13,7 +13,7 @@ inferx_add_test(
 inferx_add_test(
   NAME tensor_parallel_test
   SRCS tensor_parallel_test.cc
-  DEPS inferx::engine inferx::dist
+  DEPS inferx::engine
   WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
   TIMEOUT 300
   LABELS integration

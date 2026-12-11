@@ -33,17 +33,9 @@ inferx_add_library(
     inferx::topology
 )
 
-# inferx_dist -- tensor-parallel worker topology: the controller-side
-# process pool (posix_spawn, one worker per device), the IPC wire protocol
-# over Boost.InterProcess message queues, and the worker-side engine loop.
-inferx_add_library(
-  NAME dist
-  SRCS
-    worker_ipc.cc
-    worker_launch.cc
-    worker_main.cc
-  DEPS
-    inferx::engine
-    absl::status absl::statusor absl::strings
-  PRIVATE_DEPS ${CMAKE_DL_LIBS}
-)
+# NOTE: the multi-process IPC worker path (worker_ipc/worker_launch/
+# worker_main, target inferx::dist) was deleted 2026-12-11 -- it had no
+# live callers, its world>1 mode never worked (one command queue shared
+# across ranks), and its engine loop was superseded by EngineLoop
+# (docs/design_review.md 5.3). dist/ keeps only the TP data plane:
+# collectives (comm), topology, shard.
