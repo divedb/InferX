@@ -217,7 +217,8 @@ TEST_F(SamplerTest, RepetitionPenaltyPushesOffHistory) {
   SamplingParams penalized;
   penalized.repetition_penalty = 8.0f;
   const std::vector<int32_t> history{5, 5};  // 9 / 8 + ... demoted below 6.
-  const SamplingMetadata::PerRequest batch[] = {{&penalized, 0, &history}};
+  const SamplingMetadata::PerRequest batch[] = {{&penalized, 0,
+                                                 absl::MakeConstSpan(history)}};
   const SamplingMetadata metadata = SamplingMetadata::Build(8, batch);
   OpContext ctx(*runtime_, stream_);
   const auto output = (*sampler)->Sample(ctx, logits, metadata);
@@ -280,9 +281,9 @@ TEST_F(SamplerTest, CudaPipelineAgreesWithCpuReference) {
   c.logit_bias[10] = 2.5f;
   c.allowed_token_ids = {};
   c.repetition_penalty = 1.3f;
-  const SamplingMetadata::PerRequest batch[] = {{&a, 0, nullptr},
-                                                {&b, 3, &history},
-                                                {&c, 1, &history}};
+  const SamplingMetadata::PerRequest batch[] = {{&a, 0, {}},
+                                                {&b, 3, absl::MakeConstSpan(history)},
+                                                {&c, 1, absl::MakeConstSpan(history)}};
   const SamplingMetadata metadata = SamplingMetadata::Build(64, batch);
   OpContext ctx(*cuda_, cuda_stream_);
   const auto gpu_out = (*gpu)->Sample(ctx, logits, metadata);

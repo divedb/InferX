@@ -337,7 +337,7 @@ for (;;) {
 | 1 | EngineCore 真身：engine 线程 + 命令队列 + OutputProcessor | P0-1 | ~600 行新代码 |
 | 2 | 删除多进程 IPC worker 路径 | P0-2 / P0-3 / P0-4 | −738 行 |
 | 3 | MoE 设备侧 dispatch + grouped GEMM（已完成） | P1-5（前半） | ~420 行 |
-| 4 | 常驻 rank 线程 + event 采样回读 + 去 O(n²) 拷贝 | P1-5（后半）/ P1-6 / P2-10 | ~300 行 |
+| 4 | 常驻 rank 线程 + event 采样回读 + 去 O(n²) 拷贝（已完成） | P1-5（后半）/ P1-6 / P2-10 | ~350 行 |
 | 5 | StreamDetokenizer + max_pending_tokens 背压 | P1-8 | ~250 行 |
 | 6 | Kernel workspace 契约 + CUDA graph（decode-only） | P2-9 | ~350 行 |
 
@@ -614,7 +614,7 @@ scatter 全程**零 host 往返**——原来每层每步一次的 counts D2H +
 
 ---
 
-### 5.5 Step 4 — 常驻 rank 线程 + event 采样回读
+### 5.5 Step 4 — 常驻 rank 线程 + event 采样回读（已完成 2026-12-11）
 
 **解决**：P1-5 后半 / P1-6 / P2-10。
 
@@ -636,6 +636,43 @@ scatter 全程**零 host 往返**——原来每层每步一次的 counts D2H +
 
 **验证**：`tests/integration/models/tensor_parallel_test.cc` 既有 TP 回归 +
 单卡 `model_test.cc`；新增 `tests/unit/engine/rank_executor_test.cc`。
+
+**实施结果（2026-12-11，已完成）**：
+
+| 项 | 结果 |
+| --- | --- |
+| 新增 | `src/engine/rank_executor.h/.cc`（常驻线程 + `absl::Mutex::Await` 停泊）+ `tests/unit/engine/rank_executor_test.cc`（5 用例：顺序往返/独立线程/异常恢复/错误传播/析构 join） |
+| 修改 | `model_runner.h/.cc`（`peer_executors_`、pinned staging + event、去 O(n²) 历史拷贝、自定义析构）、`sampling_metadata.h`（`history` 指针→span）、`sampling_test.cc`（聚合初始化适配） |
+| 构建 | ✅ 零错误 |
+| 测试 | `rank_executor_test` 5/5；**`qwen3_forward_test` 通过**——真实 GPU 模型金标轨迹验证了新的 event 回读路径与 span 历史的数值正确性；`sampling_test` 验证 span API |
+| 全量回归 | **50 / 54**（基线 +1 新测试；失败集合仍为 4 个已立案问题，零新增） |
+
+具体改动：
+
+- **`ExecuteGroup`**：`std::async` per-step（每 rank 每步一次线程创建/销毁）
+  → `RankExecutor` 常驻线程（`CreateGroup` 初始化后创建，声明序保证
+  先于 `workers_` 析构——线程借用的 Worker 仍存活）；组屏障语义
+  （Submit→Wait 严格交替）不变；
+- **`RunStep` 采样回读**：driver rank 走 pinned staging（
+  `AllocatePinnedHost`，异步拷贝为真异步）+ copy 后 `RecordEvent` +
+  `SynchronizeEvent`——host 只等回读事件，**流保持可入队状态**
+  （P1-5 后半 + 步重叠的挂钩）；TP peer rank 无采样输出，保留
+  full-stream sync（故障在下一个 collective 前显形）；
+- **采样历史**：`PerRequest::history` 从
+  `const std::vector<int32_t>*` 改为 `absl::Span<const int32_t>`，
+  `RunStep` 直接借用 `InputBatch` 行（行只在步间增长），删除每步
+  每请求整序列拷贝（生成期 O(n²) → O(1)），P2-10 解决；
+- `ModelRunner` 析构：retire 流 → 释放 pinned（新增真实析构体）。
+
+与计划的偏差（记录在案）：
+
+- **双缓冲顺延**：步骤循环仍串行（engine 线程等 event 后才入队下一
+  步），单 pinned 缓冲即正确；双缓冲在步重叠（§4.2 决策 9 的 ③/④
+  阶段）落地时才有意义；
+- TP 多 rank 集成测试（`tensor_parallel_test` 走真实
+  `ExecuteGroup`→`RankExecutor` 路径）因本机无权重无法执行（已立案），
+  `RankExecutor` 单测 + `qwen3_forward_test`（单卡 driver 路径）覆盖了
+  本次改动可验证的全部面。
 
 ---
 

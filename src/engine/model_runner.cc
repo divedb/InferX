@@ -1,10 +1,11 @@
 #include "inferx/engine/model_runner.h"
 
 #include <algorithm>
-#include <future>
+#include <cstring>
 #include <limits>
 #include <utility>
 
+#include "engine/rank_executor.h"
 #include "inferx/dist/nccl_comm.h"
 #include "inferx/engine/worker.h"
 #include "inferx/models/registry.h"
@@ -44,7 +45,17 @@ ModelRunner::ModelRunner(std::unique_ptr<models::Model> model, DeviceRuntime* ru
   op_ = std::make_unique<ops::OpContext>(*runtime_, stream_);
 }
 
-ModelRunner::~ModelRunner() = default;
+ModelRunner::~ModelRunner() {
+  // Retire any in-flight work before freeing the staging buffer; the
+  // event handle self-destroys through the runtime it borrowed.
+  if (runtime_ != nullptr && stream_ != DeviceStream{}) {
+    (void)runtime_->Streams().SynchronizeStream(stream_);
+  }
+  if (runtime_ != nullptr && sample_staging_ != nullptr) {
+    (void)runtime_->Memory().FreePinnedHost(sample_staging_);
+    sample_staging_ = nullptr;
+  }
+}
 
 Status ModelRunner::LoadModel(const models::ModelLoadOptions& options) {
   if (!model_) return FailedPreconditionError("LoadModel requires a local runner");
@@ -255,6 +266,20 @@ Status ModelRunner::InitializeKVCache(int64_t kv_bytes, const CacheConfig& cache
     ops_.push_back(std::move(op));
   }
   input_batch_ = std::make_unique<InputBatch>(max_num_seqs_, config.max_model_len + 1);
+
+  // The driver rank's readback path: page-locked staging plus the event
+  // the host waits on per step (RunStep). Peer ranks keep the plain
+  // full-stream sync — they produce no host values.
+  if (sampler_ != nullptr) {
+    INFERX_ASSIGN_OR_RETURN(
+        sample_staging_,
+        runtime_->Memory().AllocatePinnedHost(
+            static_cast<size_t>(max_num_seqs_) * sizeof(std::int32_t),
+            /*alignment=*/64));
+    INFERX_ASSIGN_OR_RETURN(OwnedEvent event,
+                            runtime_->Streams().CreateEvent(/*timing=*/false));
+    sample_event_ = std::move(event);
+  }
   return OkStatus();
 }
 
@@ -396,32 +421,50 @@ Status ModelRunner::RunStep(const SchedulerOutput& step, ModelRunnerOutput* out)
   // prompt has no valid next-token distribution; its row samples garbage
   // that the watermark check below discards.
   std::vector<int32_t> sampled(batch.size(), -1);
+  bool sample_pending = false;
   if (sampler_ != nullptr) {
+    // The penalty history borrows the InputBatch row directly: no
+    // per-step copy of the whole sequence (O(seq_len) per request per
+    // step, O(n^2) over a generation). The row only grows between steps
+    // — never during one — so the span is stable for the Build call.
     std::vector<sampling::SamplingMetadata::PerRequest> rows;
     rows.reserve(batch.size());
-    std::vector<std::vector<TokenId>> histories(batch.size());
     for (size_t i = 0; i < batch.size(); ++i) {
       const int batch_row = batch[i];
-      histories[i].assign(
-          input_batch_->TokensAt(batch_row),
-          input_batch_->TokensAt(batch_row) + input_batch_->NumTokens(batch_row));
       sampling::SamplingMetadata::PerRequest row;
       row.params = &input_batch_->ParamsAt(batch_row);
       row.rng_offset = input_batch_->RngOffset(batch_row);
-      row.history = &histories[i];
+      row.history = absl::MakeConstSpan(input_batch_->TokensAt(batch_row),
+                                        input_batch_->NumTokens(batch_row));
       rows.push_back(row);
     }
     sampling::SamplingMetadata metadata =
         sampling::SamplingMetadata::Build(spec.vocab_size, absl::MakeConstSpan(rows));
     INFERX_ASSIGN_OR_RETURN(sampling::SamplerOutput result,
                             sampler_->Sample(*op_, logits, metadata));
+    // Readback through the page-locked staging buffer: the async copy is
+    // genuinely asynchronous, and the event recorded after it is the
+    // only thing the host waits on — the stream itself stays free for
+    // the next step's enqueue (the pipelining hook, docs/design_review.md
+    // §5.5).
     INFERX_RETURN_IF_ERROR(runtime_->Memory().CopyAsync(
-        sampled.data(), result.sampled_token_ids.Data(), sampled.size() * sizeof(int32_t),
-        CopyKind::kDeviceToHost, stream_));
+        sample_staging_, result.sampled_token_ids.Data(),
+        sampled.size() * sizeof(int32_t), CopyKind::kDeviceToHost, stream_));
+    INFERX_RETURN_IF_ERROR(
+        runtime_->Streams().RecordEvent(sample_event_.Get(), stream_));
+    sample_pending = true;
   }
 
-  // Everything downstream reads host values; one sync retires the step.
-  INFERX_RETURN_IF_ERROR(runtime_->Streams().SynchronizeStream(stream_));
+  if (sample_pending) {
+    INFERX_RETURN_IF_ERROR(
+        runtime_->Streams().SynchronizeEvent(sample_event_.Get()));
+    std::memcpy(sampled.data(), sample_staging_,
+                sampled.size() * sizeof(std::int32_t));
+  } else {
+    // No sampler on this rank (a TP peer): retire the step's kernels so
+    // failures surface here rather than at the next collective.
+    INFERX_RETURN_IF_ERROR(runtime_->Streams().SynchronizeStream(stream_));
+  }
 
   out->samples.reserve(batch.size());
   for (size_t i = 0; i < batch.size(); ++i) {
@@ -572,6 +615,16 @@ StatusOr<std::unique_ptr<ModelRunner>> ModelRunner::CreateGroup(
       INFERX_RETURN_IF_ERROR(worker->InitializeFromConfig(budget, cache, scheduler));
       INFERX_RETURN_IF_ERROR(worker->WarmUp(execution));
     }
+    // Persistent rank threads for the multi-rank group (created after
+    // initialization: they borrow the workers and only run steps).
+    if (runner->workers_.size() > 1) {
+      runner->peer_executors_.reserve(runner->workers_.size() - 1);
+      for (size_t rank = 1; rank < runner->workers_.size(); ++rank) {
+        Worker* worker = runner->workers_[rank].get();
+        runner->peer_executors_.push_back(std::make_unique<RankExecutor>(
+            [worker](const SchedulerOutput& step) { return worker->ExecuteModel(step); }));
+      }
+    }
     return OkStatus();
   };
   const Status status = initialize();
@@ -586,26 +639,15 @@ StatusOr<ModelRunnerOutput> ModelRunner::ExecuteGroup(const SchedulerOutput& out
   if (check_health_) INFERX_RETURN_IF_ERROR(check_health_());
   if (workers_.size() == 1) return workers_.front()->ExecuteModel(output);
 
-  // Dispatch the same logical step to every rank. Each rank's runner
+  // Dispatch the same logical step to every rank on the persistent
+  // executor threads (no per-step thread creation). Each rank's runner
   // validates and binds its rank-local state; a failure on any rank
   // poisons the group rather than retrying mutated state.
-  std::vector<std::future<StatusOr<ModelRunnerOutput>>> pending;
-  try {
-    pending.reserve(workers_.size() - 1);
-    for (size_t rank = 1; rank < workers_.size(); ++rank) {
-      pending.push_back(std::async(
-          std::launch::async,
-          [runner = workers_[rank].get(), &output] { return runner->ExecuteModel(output); }));
-    }
-  } catch (const std::exception& error) {
-    const Status failure = InternalError("could not start rank execution: ", error.what());
-    abort_(failure);
-    return failure;  // Futures join before the borrowed output expires.
-  }
+  for (const auto& executor : peer_executors_) executor->Submit(output);
   auto result = workers_.front()->ExecuteModel(output);
   Status failure = result.status();
-  for (auto& future : pending) {
-    auto peer_result = future.get();
+  for (const auto& executor : peer_executors_) {
+    auto peer_result = executor->Wait();
     if (failure.ok() && !peer_result.ok()) failure = peer_result.status();
   }
   if (!failure.ok()) {

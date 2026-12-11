@@ -46,8 +46,10 @@ struct SamplingMetadata {
   struct PerRequest {
     const SamplingParams* params = nullptr;  ///< Borrowed for the Build call.
     std::uint64_t rng_offset = 0;            ///< Generated tokens so far.
-    /// Prompt plus generated tokens, for penalties; borrowed for Build.
-    const std::vector<std::int32_t>* history = nullptr;
+    /// Prompt plus generated tokens, for penalties; borrowed for Build —
+    /// a span so callers can lend flat storage (an InputBatch row)
+    /// without copying the sequence per step.
+    absl::Span<const std::int32_t> history;
   };
 
   int batch = 0;
@@ -124,10 +126,10 @@ struct SamplingMetadata {
       d.bias_ptr.push_back(static_cast<int32_t>(d.bias_entries.size()));
       for (int32_t token : p.allowed_token_ids) d.allow_entries.push_back(token);
       d.allow_ptr.push_back(static_cast<int32_t>(d.allow_entries.size()));
-      if (per.history != nullptr) {
+      if (!per.history.empty()) {
         // Deduplicate with counts: presence fires once, frequency scales.
         std::map<int32_t, int32_t> counts;
-        for (int32_t token : *per.history) counts[token]++;
+        for (int32_t token : per.history) counts[token]++;
         for (const auto& [token, count] : counts) {
           d.hist_entries.push_back((uint64_t(static_cast<uint32_t>(token)) << 32) |
                                    uint32_t(count));

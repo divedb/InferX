@@ -1,3 +1,6 @@
+# rank_executor_test includes the private src/engine header.
+include_directories(${PROJECT_SOURCE_DIR}/src)
+
 inferx_add_test(
   NAME request_test
   SRCS request_test.cc
@@ -22,6 +25,13 @@ inferx_add_test(
 inferx_add_test(
   NAME engine_loop_test
   SRCS engine_loop_test.cc
+  DEPS inferx::engine
+  LABELS unit
+)
+
+inferx_add_test(
+  NAME rank_executor_test
+  SRCS rank_executor_test.cc
   DEPS inferx::engine
   LABELS unit
 )

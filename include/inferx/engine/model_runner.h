@@ -18,6 +18,7 @@
 
 namespace inferx {
 class Worker;
+class RankExecutor;
 
 /// Executes scheduler steps. Create builds a group of rank-local Workers;
 /// each Worker drives a local runner's lifecycle and owns its device resources.
@@ -61,6 +62,10 @@ class ModelRunner {
   Status RunStep(const SchedulerOutput& step, ModelRunnerOutput* out);
 
   std::vector<std::unique_ptr<Worker>> workers_;
+  /// Persistent per-rank execution threads (workers 1..N-1), created by
+  /// CreateGroup for multi-rank worlds; declared after workers_ so the
+  /// threads (which borrow the workers) join before the workers die.
+  std::vector<std::unique_ptr<RankExecutor>> peer_executors_;
   std::function<void(const Status&)> abort_;
   std::function<Status()> check_health_;
 
@@ -79,6 +84,13 @@ class ModelRunner {
   int64_t max_num_seqs_ = 0;
   bool capture_logits_ = false;
   std::vector<Tensor> captured_logits_;
+
+  /// \brief Page-locked staging for the driver's sampled-token readback
+  ///        (allocated with the sampler; null on peer ranks).
+  void* sample_staging_ = nullptr;
+  /// \brief Recorded right after the sample readback copy; the only
+  ///        thing the host waits on per step (see RunStep).
+  OwnedEvent sample_event_{};
 };
 }  // namespace inferx
 #endif  // INFERX_ENGINE_MODEL_RUNNER_H_
