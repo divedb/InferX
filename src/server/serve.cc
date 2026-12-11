@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "inferx/core/logging.h"
+#include "server/engine_core.h"
 #include "server/http/http_server.h"
 #include "server/http/routes.h"
 #include "server/server_state.h"

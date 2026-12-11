@@ -5,6 +5,8 @@
 #include <vector>
 
 #include "server/engine_core.h"
+#include "server/inference_service.h"
+#include "server/request_stream.h"
 #include "server/serving_types.h"
 
 // Unit tests for the EngineCore API stub: id minting and the
@@ -29,7 +31,8 @@ TEST(EngineCoreTest, AllocateIdsMonotonically) {
 
 TEST(EngineCoreTest, StubSubmitDeliversErrorTerminal) {
   auto engine = EngineCore::CreateForTest();
-  auto stream = engine->Submit(Request(engine->AllocateId(), {1, 2, 3}),
+  auto stream = engine->Submit(GenerateRequest{.id = engine->AllocateId(),
+                                                .prompt_tokens = {1, 2, 3}},
                                NullPoster());
   ASSERT_TRUE(stream.ok()) << stream.status();
 
@@ -52,7 +55,8 @@ TEST(EngineCoreTest, StubSubmitDeliversErrorTerminal) {
 
 TEST(EngineCoreTest, CancelAfterTerminalIsHarmless) {
   auto engine = EngineCore::CreateForTest();
-  auto stream = engine->Submit(Request(engine->AllocateId(), {5}),
+  auto stream = engine->Submit(GenerateRequest{.id = engine->AllocateId(),
+                                                .prompt_tokens = {5}},
                                NullPoster());
   ASSERT_TRUE(stream.ok()) << stream.status();
   stream->Cancel();
@@ -63,6 +67,23 @@ TEST(EngineCoreTest, CancelAfterTerminalIsHarmless) {
   auto event = awaiter.await_resume();
   ASSERT_TRUE(event.has_value());
   EXPECT_EQ(event->reason, FinishReason::kError);  // Original terminal.
+}
+
+TEST(EngineCoreTest, EngineCoreIsAnInferenceService) {
+  auto engine = EngineCore::CreateForTest();
+  InferenceService& service = *engine;  // Interface match.
+
+  GenerateRequest request;
+  request.id = service.AllocateId();
+  request.prompt_tokens = {9};
+  auto stream = service.Submit(std::move(request), NullPoster());
+  ASSERT_TRUE(stream.ok()) << stream.status();
+  auto awaiter = stream->Next();
+  ASSERT_TRUE(awaiter.await_ready());
+  auto event = awaiter.await_resume();
+  ASSERT_TRUE(event.has_value());
+  EXPECT_TRUE(event->terminal);
+  EXPECT_EQ(event->num_prompt_tokens, 1);
 }
 
 TEST(EngineCoreTest, CreateReportsPendingIntegration) {

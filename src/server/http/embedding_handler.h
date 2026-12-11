@@ -11,7 +11,7 @@
 namespace inferx::server {
 
 class TokenizerPool;
-class EngineCore;
+class InferenceService;
 class ServerState;
 
 }  // namespace inferx::server
@@ -22,17 +22,19 @@ using cinatra::coro_http_request;
 using cinatra::coro_http_response;
 
 /// \brief POST /v1/embeddings — encode, submit, one terminal carrying
-///        the vector. Engine integration pending: a null engine
-///        answers 404 (the endpoint is advertised only once a model
-///        with a pooling head serves it).
+///        the vector. Registered only when an inference service exists
+///        (BuildRoutes, decision F); pooling-head detection refines
+///        that gate once the engine lands.
 class EmbeddingHttpHandler : public HttpHandler {
  public:
   /// \param tokenizers        Prompt-encode pool (must be non-null).
-  /// \param engine            Inference engine; null → 404.
+  /// \param engine            Inference service (non-null when the
+  ///                          route is registered).
   /// \param state             Admission + drain (must be non-null).
   /// \param served_model_name Reported when the request omits `model`.
-  EmbeddingHttpHandler(TokenizerPool* tokenizers, EngineCore* engine,
-                       ServerState* state, std::string served_model_name);
+  EmbeddingHttpHandler(TokenizerPool* tokenizers,
+                       InferenceService* engine, ServerState* state,
+                       std::string served_model_name);
 
   async_simple::coro::Lazy<void> Handle(
       coro_http_request& request,
@@ -40,7 +42,7 @@ class EmbeddingHttpHandler : public HttpHandler {
 
  private:
   TokenizerPool* tokenizers_;
-  EngineCore* engine_;
+  InferenceService* engine_;
   ServerState* state_;
   std::string served_model_name_;
 };

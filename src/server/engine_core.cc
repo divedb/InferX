@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "inferx/core/logging.h"
+#include "inferx/engine/request.h"
 
 namespace inferx::server {
 
@@ -29,40 +30,42 @@ RequestId EngineCore::AllocateId() {
   return next_id_.fetch_add(1, std::memory_order_relaxed);
 }
 
-StatusOr<RequestStream> EngineCore::Submit(Request request,
+StatusOr<RequestStream> EngineCore::Submit(GenerateRequest request,
                                            TaskPoster poster) {
-  auto state = std::make_shared<RequestStream::State>();
-  state->poster = std::move(poster);
+  // Serving spec → engine request: the one place the boundary is
+  // crossed. The engine's mutable Request (scheduler state machine)
+  // stays inside this translation.
+  Request engine_request(request.id, std::move(request.prompt_tokens),
+                         std::move(request.sampling), request.arrival_time);
+
+  RequestStreamProducer producer{std::move(poster)};
   // No engine thread yet: fail through the stream's normal terminal path
   // so handlers run their complete flow. The real implementation submits
-  // `request` to the scheduler loop and leaves the stream to the engine's
+  // `engine_request` to the scheduler loop, installs the abort→
+  // AbortRequests forwarding, and leaves the stream to the engine's
   // event deliveries.
-  state->abort_hook = [state] {
+  producer.SetAbortHook([producer]() mutable {
     StreamEvent aborted;
     aborted.terminal = true;
     aborted.reason = FinishReason::kAborted;
-    state->poster.post([state, aborted = std::move(aborted)]() mutable {
-      // Re-dispatch through Push for the queue/waiter bookkeeping.
-      RequestStream stream{state};
-      stream.Push(std::move(aborted));
-    });
-  };
-  RequestStream stream{state};
+    producer.Push(std::move(aborted));
+  });
+  RequestStream stream = producer.MakeStream();
   StreamEvent failure;
   failure.terminal = true;
   failure.reason = FinishReason::kError;
-  failure.num_prompt_tokens = request.NumPromptTokens();
+  failure.num_prompt_tokens = engine_request.NumPromptTokens();
   failure.error =
       UnimplementedError("engine not available (integration pending)");
-  stream.Push(std::move(failure));
+  producer.Push(std::move(failure));
   return stream;
 }
 
-void EngineCore::Abort(RequestId id) {
+void EngineCore::Cancel(RequestId id) {
   // TODO(engine): forward to the scheduler's AbortRequests (unknown ids
   // are ignored there); the engine then finishes the request with
   // kAborted and the stream terminates through Push.
-  INFERX_LOG(INFO) << "EngineCore::Abort(" << id << ") — no engine yet";
+  INFERX_LOG(INFO) << "EngineCore::Cancel(" << id << ") — no engine yet";
 }
 
 void EngineCore::SetFailureHook(std::function<void(Status)> on_failure) {

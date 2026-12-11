@@ -84,7 +84,7 @@ struct RequestMeta { std::string id, model; int64_t created; };
 ```
 
 Encode jobs (`tokenizer_pool.h`) and engine stream events
-(`engine_core.h`):
+(`request_stream.h`):
 
 ```cpp
 struct EncodeJob {
@@ -148,26 +148,28 @@ class TokenizerPool {
 
 ---
 
-## 4. EngineCore / RequestStream (`src/server/engine_core.{h,cc}`)
+## 4. InferenceService / EngineCore / RequestStream
 
-The serving-side wrapper over the inference engine: a background engine
-thread running the scheduler loop, plus the pull-side stream the handler
-consumes.
+`request_stream.h` holds the delivery protocol (`StreamEvent`, the
+consumer-side `RequestStream`, the producer-side
+`RequestStreamProducer`); `inference_service.h` holds the boundary
+interface plus the immutable `GenerateRequest` submission spec — the
+serving layer's only view of the engine:
 
 ```cpp
-class EngineCore {
- public:
-  static StatusOr<std::unique_ptr<EngineCore>> Create(
-      const ModelConfig&, const CacheConfig&, const SchedulerConfig&,
-      const ExecutionConfig&, const ParallelConfig&);
-  static std::unique_ptr<EngineCore> CreateForTest();
+struct GenerateRequest {              // immutable submission spec
+  RequestId id;
+  std::vector<TokenId> prompt_tokens;
+  sampling::SamplingParams sampling;
+  double arrival_time;                // 0.0 = unset today
+};
 
-  RequestId AllocateId();                          // atomic, from 1
-  StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
-  void Abort(RequestId id);                        // idempotent
-  void SetFailureHook(std::function<void(Status)>);
-  void RequestStop();
-  void WaitStopped();
+class InferenceService {              // EngineCore implements it
+ public:
+  virtual RequestId AllocateId() = 0;
+  virtual StatusOr<RequestStream> Submit(GenerateRequest request,
+                                         TaskPoster poster) = 0;
+  virtual void Cancel(RequestId id) = 0;
 };
 
 class RequestStream {
@@ -177,6 +179,14 @@ class RequestStream {
   void Cancel();                       // any thread; aborts the request
 };
 ```
+
+`EngineCore` (`engine_core.{h,cc}`) is the in-process implementation: a
+background engine thread running the scheduler loop plus the
+submit/cancel surface above, plus owner-side lifecycle
+(`Create/SetFailureHook/RequestStop/WaitStopped`). It is the single
+translation point between `GenerateRequest` and the engine's internal
+mutable Request — no engine type escapes it (`engine_core.h` includes
+no engine headers beyond the shared request vocabulary).
 
 - `Submit` pins the caller's event loop (the `TaskPoster`): every event
   delivery and `Next()` resumption happens there. The engine thread
@@ -192,11 +202,6 @@ class RequestStream {
   implementation without touching the HTTP layer. In-process threads are
   the current choice — C++ gains nothing from process isolation here and
   would pay per-batch serialization.
-- **TARGET (§12)**: `EngineCore` becomes the implementation of the
-  `InferenceService` interface and takes the immutable `GenerateRequest`
-  value type instead of `inferx::Request`; the engine-thread loop is the
-  one in `src/dist/worker_main.cc` with event delivery added (§12.4).
-
 **Current state**: API shape only. `Submit` fails every request through
 the normal terminal path (`kError` / `UnimplementedError`) so the HTTP
 completion/embedding handlers exercise their full flow; the real engine
@@ -246,14 +251,14 @@ registers them (§5.4). Chat and text completions share one flow —
 per Rpc type:
 
 ```
+(registered only when an inference service exists — no engine, no route)
 parse (400 on bad JSON)
-engine null? → 503                     (TARGET: route unregistered → 404)
 ServerState::Guard (drain-aware admission against max_inflight_requests)
 BuildSamplingParams(rpc, defaults, VocabInfo)   → 400
 co_await pool->EncodeAsync(job, poster)         → 503/400
 prompt + max_tokens vs model_max_len            → 400
 id = engine->AllocateId()
-stream = engine->Submit(Request(id, tokens, params), poster)
+stream = engine->Submit(GenerateRequest{id, tokens, params}, poster)
 if streaming:
     SSE headers (only after encode+submit succeed), begin_chunked
     while (event = co_await stream->Next())
@@ -273,7 +278,8 @@ else:
   inflight slot: tracked for draining, not admission-limited).
 - `DetokenizeHttpHandler` — synchronous, per-thread decode instance.
 - `EmbeddingHttpHandler` — encode, submit, one terminal carrying the
-  vector; engine null → 404 today.
+  vector; registered with the completion routes only (pooling-head
+  detection refines the gate once the engine lands).
 - `ModelsHttpHandler` / `HealthHttpHandler` / `MetricsHttpHandler`
   (`system_handler.{h,cc}`) — coroutine bodies over synchronous logic.
   `/metrics` sits behind auth like the rest of `/v1`; `/health` stays
@@ -337,8 +343,8 @@ Cancellation paths: today only the dead-streaming-connection case
 (write failure → `Cancel()` → `kAborted` terminal → finish frames).
 Client disconnect before the first write, the three per-request
 timeouts, and the drain deadline are pending (§14). All of them
-converge on `EngineCore::Abort` → `kAborted` terminal → normal stream
-completion.
+converge on `InferenceService::Cancel` → `kAborted` terminal → normal
+stream completion.
 
 ---
 
@@ -362,7 +368,7 @@ completion.
   `ServerState`'s
   atomics (in-flight count, drain flag) are the only cross-request
   mutable serving state.
-- `HttpServer::RequestShutdown`, `EngineCore::AllocateId/Abort`:
+- `HttpServer::RequestShutdown`, `InferenceService` methods:
   thread-safe.
 
 ---
@@ -425,10 +431,11 @@ Status RunServe(const ServeConfig& config) {
                                     config.server.tokenizer_workers,
                                     config.server.tokenizer_queue_limit));
 
-  // 2. Engine core — pending; until then completion/embeddings answer
-  //    503/404 while tokenize/detokenize/models/health serve normally.
+  // 2. Engine core — pending; until then the completion/embedding
+  //    routes are not registered (404) while
+  //    tokenize/detokenize/models/health serve normally.
   //    engine->SetFailureHook([&] { server.RequestShutdown(); });
-  server::EngineCore* engine = nullptr;
+  server::EngineCore* engine = nullptr;   // an InferenceService
 
   // 3. Shared serving state: drain phase + in-flight accounting.
   server::ServerState state{config.server.max_inflight_requests};
@@ -469,7 +476,10 @@ src/server/
   serving_types.h                // result types, TaskPoster, VocabInfo.
   server_state.h / .cc           // inflight/drain serving state (+ Guard).
   tokenizer_pool.h / .cc         // encode pool + EncodeAwaitable + decode.
-  engine_core.h / .cc            // engine bridge + RequestStream.
+  request_stream.h               // StreamEvent + RequestStream +
+                                  //   RequestStreamProducer.
+  inference_service.h            // boundary interface + GenerateRequest.
+  engine_core.h / .cc            // InferenceService over the real engine.
   http/
     http_server.h / .cc          // pimpl frontend: transport + mounting
                                   //   (+ BearerAuthAspect, mount-time).
@@ -507,11 +517,14 @@ http/ ──► TokenizerPool ──► Tokenizer (inferx::tokenizer)
 
 ## 12. Refactor: Target Architecture (agreed 2026-12-11)
 
-This section records the agreed refactor direction. Names marked TARGET
-do not exist yet; each step in §13 moves the tree towards them and
-updates the affected sections above. Everything in §1–§11 that the
-refactor keeps (RequestStream/TaskPoster protocol, coroutine-as-session,
-tokenizer pool, openai_format, dependency-direction rules) is final.
+This section records the agreed refactor direction. Items marked TARGET
+do not exist yet; each completed step in §13 moves the tree towards them
+and updates the affected sections above. Steps 1–3 have landed: the
+interface sketches below are current except where noted (remaining
+TARGET: `ServerStack`, Step 4; engine integration, Step 5). Everything
+in §1–§11 that the refactor keeps (RequestStream/TaskPoster protocol,
+coroutine-as-session, tokenizer pool, openai_format,
+dependency-direction rules) is final.
 
 ### 12.1 Decisions
 
@@ -537,7 +550,7 @@ tokenizer pool, openai_format, dependency-direction rules) is final.
 | `TokenizerPool` | unchanged (§3) | — |
 | `openai_format` | unchanged (pure parse/format) | — |
 
-### 12.3 Core interfaces (target; sketch-level)
+### 12.3 Core interfaces (current unless noted; sketch-level)
 
 ```cpp
 // src/server/server_state.h
@@ -552,7 +565,7 @@ class ServerState {
                                       // endpoints) or ungated (tracked)
 };
 
-// src/server/inference_service.h — framework-free
+// src/server/inference_service.h — framework-free (landed, Step 3)
 struct GenerateRequest {              // immutable submission spec
   RequestId id;
   std::vector<TokenId> prompt_tokens;
@@ -563,12 +576,12 @@ struct GenerateRequest {              // immutable submission spec
 class InferenceService {
  public:
   virtual ~InferenceService() = default;
+  virtual RequestId AllocateId() = 0;
   virtual StatusOr<RequestStream> Submit(GenerateRequest request,
                                          TaskPoster poster) = 0;
   virtual void Cancel(RequestId id) = 0;    // idempotent
-  // Thread-safe snapshot for /health and /metrics; shape lands with
-  // Step 3.
-  virtual EngineHealthSnapshot Health() const = 0;
+  // Engine stats/health surface lands with the engine integration
+  // (Step 5), when real scheduler counters exist to report.
 };
 
 // src/server/http/http_handler.h
@@ -682,10 +695,19 @@ is unchanged unless stated, and this document is updated with it.
   `handlers.{h,cc}` deleted; the composition root builds the table via
   `BuildRoutes(HandlerDeps)` and no longer sees individual handler
   classes.
-- [ ] **Step 3** — introduce `InferenceService` + `GenerateRequest`;
-  `EngineCore` implements the interface; the serving boundary stops
-  including `inferx/engine/request.h`; completion/embedding routes are
-  registered only when a service exists (503 → 404; tests updated).
+- [x] **Step 3** — `InferenceService` + `GenerateRequest` landed
+  (`inference_service.h`); `RequestStream`/`StreamEvent` extracted to
+  `request_stream.h` with a producer-side `RequestStreamProducer` (test
+  fakes can drive streams); `EngineCore` implements the interface
+  (`engine_core.h` no longer includes any engine header beyond the
+  request vocabulary; the GenerateRequest→Request translation lives in
+  `engine_core.cc`); completion/embedding routes register only when a
+  service exists (503 → 404); `FakeInferenceService`-backed e2e tests
+  cover buffered/streaming completions and chat without a GPU. Also
+  fixed a latent streaming bug the new tests exposed: the SSE response
+  head lacked `format_type::chunked`, so coro_http wrote the default
+  "200 OK" body with a Content-Length and clients discarded the chunked
+  frames (streaming never worked end-to-end before).
 - [ ] **Step 4** — land `ServerStack` as the assembly root
   (`Create`/`Run`/`RequestShutdown`); `RunServe` becomes a thin wrapper;
   the engine failure hook (`SetFailureHook` → `RequestShutdown`) is
@@ -711,11 +733,12 @@ is unchanged unless stated, and this document is updated with it.
   against future tokens; hold back a small suffix window; never split
   UTF-8). Until it lands, handlers decode per batch and a multi-byte
   character can straddle two SSE frames.
-- Embedding mode plumbing through the engine (pooling head detection →
-  register the route only when the model supports it).
+- Embedding mode plumbing through the engine (pooling head detection
+  narrows the route registration gate from "a service exists" to "the
+  model supports it").
 - Engine metrics export: `/metrics` reports HTTP inflight only today;
-  `SchedulerStats` has no path to the endpoint (thread-safe snapshot
-  via `InferenceService::Health`).
+  `SchedulerStats` has no path to the endpoint (the stats/health
+  surface joins `InferenceService` with the engine integration).
 - Legacy test files exist on disk but are not registered in
   `tests/server/CMakeLists.txt` (`openai_protocol_test`,
   `detokenizer_test`, `request_session_test`, `http/sse_sink_test`);

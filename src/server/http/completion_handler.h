@@ -17,7 +17,7 @@
 #include "openai_format.h"
 #include "respond.h"
 #include "task_poster.h"
-#include "server/engine_core.h"
+#include "server/inference_service.h"
 #include "server/server_state.h"
 #include "server/serving_types.h"
 #include "server/tokenizer_pool.h"
@@ -37,8 +37,9 @@ struct CompletionDeps {
   ServerState* state = nullptr;
   /// Prompt encode + per-thread decode (must be non-null).
   TokenizerPool* tokenizers = nullptr;
-  /// Inference engine; null → 503 until the engine integration lands.
-  EngineCore* engine = nullptr;
+  /// Inference service; the completion routes are registered only when
+  /// this is non-null (BuildRoutes, decision F) — the flow assumes it.
+  InferenceService* engine = nullptr;
   /// Name reported in responses when the request omits `model`.
   std::string served_model_name;
   /// Request sampling defaults merged over the checkpoint's
@@ -133,12 +134,6 @@ async_simple::coro::Lazy<void> RunCompletionFlow(
     co_return;
   }
 
-  if (deps.engine == nullptr) {
-    SetJson(response, cin::status_type::service_unavailable,
-            openai::ErrorBody("engine not available", "server_error", ""));
-    co_return;
-  }
-
   // 2. Admit (drain-aware inflight slot, held for the whole request).
   ServerState::Guard guard(*deps.state, /*gated=*/true);
   if (!guard.admitted()) {
@@ -199,8 +194,11 @@ async_simple::coro::Lazy<void> RunCompletionFlow(
       .model = rpc->model.empty() ? deps.served_model_name : rpc->model,
       .created = NowUnixSeconds(),
   };
-  auto stream = deps.engine->Submit(
-      Request(id, std::move(*prompt_tokens), std::move(params)), poster);
+  GenerateRequest generate;
+  generate.id = id;
+  generate.prompt_tokens = std::move(*prompt_tokens);
+  generate.sampling = std::move(params);
+  auto stream = deps.engine->Submit(std::move(generate), poster);
   if (!stream.ok()) {
     SetError(response, HttpCodeFor(stream.status()), stream.status());
     co_return;
@@ -215,6 +213,11 @@ async_simple::coro::Lazy<void> RunCompletionFlow(
     auto* conn = request.get_conn();
     response.set_delay(true);
     response.set_status(cin::status_type::ok);
+    // Chunked framing: without this the response head would carry the
+    // default status body ("200 OK") plus a Content-Length, and the
+    // chunked frames after it would be discarded by clients (the
+    // library's own file-serving path sets the same flag).
+    response.set_format_type(cin::format_type::chunked);
     response.add_header("Content-Type", "text/event-stream");
     response.add_header("Cache-Control", "no-cache");
     response.add_header("X-Accel-Buffering", "no");

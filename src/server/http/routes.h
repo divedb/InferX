@@ -10,7 +10,7 @@
 namespace inferx::server {
 
 class TokenizerPool;
-class EngineCore;
+class InferenceService;
 class ServerState;
 
 }  // namespace inferx::server
@@ -23,9 +23,9 @@ namespace inferx::server::http {
 struct HandlerDeps {
   /// Prompt-encode pool plus per-thread decode (must be non-null).
   TokenizerPool* tokenizers = nullptr;
-  /// Inference engine; null until the engine integration lands
-  /// (completion routes then answer 503, embeddings 404).
-  EngineCore* engine = nullptr;
+  /// Inference service; null → the completion/embedding routes are not
+  /// registered (404) while tokenize/models/health keep serving.
+  InferenceService* engine = nullptr;
   /// Drain phase + in-flight accounting (must be non-null).
   ServerState* state = nullptr;
   /// Name reported by /v1/models and responses.

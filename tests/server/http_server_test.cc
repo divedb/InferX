@@ -6,6 +6,7 @@
 #include <thread>
 #include <utility>
 
+#include "fake_engine.h"
 #include "fake_tokenizer.h"
 #include "inferx/sampling/sampling_params.h"
 #include "server/http/http_server.h"
@@ -15,8 +16,9 @@
 #include "ylt/coro_http/coro_http_client.hpp"
 
 // End-to-end tests over the real coro_http frontend: a HttpServer backed
-// by a FakeTokenizer pool and no engine — tokenize/detokenize/models/
-// health serve for real, completion routes answer 503 (engine pending).
+// by a FakeTokenizer pool and a FakeInferenceService (emits {97, 98} →
+// "ab" then stops) — the full completion flow runs without a GPU. A
+// separate engine-less server asserts the 404 semantics.
 namespace inferx::server {
 namespace {
 
@@ -50,11 +52,14 @@ class HttpServerTest : public ::testing::Test {
         {std::make_shared<FakeTokenizer>()}, /*queue_limit=*/8);
     ASSERT_TRUE(pool.ok()) << pool.status();
     pool_ = std::move(*pool);
+    // The fake engine emits ids 97/98 ("ab" through FakeTokenizer).
+    engine_ = std::make_unique<FakeInferenceService>(
+        std::vector<TokenId>{97, 98});
     ServerConfig config = TestConfig(kPort);
     state_ = std::make_unique<ServerState>(config.max_inflight_requests);
     http::HandlerDeps deps;
     deps.tokenizers = pool_.get();
-    deps.engine = nullptr;
+    deps.engine = engine_.get();
     deps.state = state_.get();
     deps.served_model_name = "test-model";
     deps.default_completion_max_tokens =
@@ -70,6 +75,7 @@ class HttpServerTest : public ::testing::Test {
     if (serve_thread_.joinable()) serve_thread_.join();
     EXPECT_TRUE(run_status_.ok()) << run_status_;
     server_.reset();
+    engine_.reset();
     state_.reset();
     pool_.reset();
   }
@@ -100,6 +106,23 @@ class HttpServerTest : public ::testing::Test {
                       std::string(result.resp_body)};
   }
 
+  /// Base-URL variants for servers other than the fixture's.
+  HttpResult GetFrom(const std::string& base, const std::string& path) {
+    coro_http_client client;
+    auto result = client.get(base + path);
+    return HttpResult{result.net_err, result.status,
+                      std::string(result.resp_body)};
+  }
+
+  HttpResult PostTo(const std::string& base, const std::string& path,
+                    const std::string& body) {
+    coro_http_client client;
+    auto result = client.post(base + path, body,
+                              coro_http::req_content_type::json);
+    return HttpResult{result.net_err, result.status,
+                      std::string(result.resp_body)};
+  }
+
   void WaitReady() {
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (std::chrono::steady_clock::now() < deadline) {
@@ -112,6 +135,7 @@ class HttpServerTest : public ::testing::Test {
   static constexpr std::uint16_t kPort = 18091;
 
   std::unique_ptr<TokenizerPool> pool_;
+  std::unique_ptr<FakeInferenceService> engine_;
   std::unique_ptr<ServerState> state_;
   std::unique_ptr<http::HttpServer> server_;
   std::thread serve_thread_;
@@ -156,12 +180,93 @@ TEST_F(HttpServerTest, DetokenizeEndToEnd) {
       << result.body;
 }
 
-TEST_F(HttpServerTest, CompletionWithoutEngineAnswers503) {
+TEST_F(HttpServerTest, TextCompletionBufferedEndToEnd) {
+  // FakeTokenizer encodes "ab" → {97, 98}; the fake engine emits those
+  // back; Decode → "ab" in the response.
+  auto result = Post("/v1/completions", R"({"prompt":"ab"})");
+  ASSERT_FALSE(result.net_err);
+  ASSERT_EQ(result.status, 200) << result.body;
+  EXPECT_NE(result.body.find(R"("text":"ab")"), std::string::npos)
+      << result.body;
+  EXPECT_NE(result.body.find(R"("finish_reason":"stop")"), std::string::npos)
+      << result.body;
+  EXPECT_NE(result.body.find(R"("prompt_tokens":2)"), std::string::npos)
+      << result.body;
+  EXPECT_NE(result.body.find(R"("completion_tokens":2)"), std::string::npos)
+      << result.body;
+  EXPECT_NE(result.body.find("\"cmpl-"), std::string::npos) << result.body;
+}
+
+TEST_F(HttpServerTest, ChatCompletionBufferedEndToEnd) {
+  // Chat renders the template (FakeTokenizer: "PROMPT[...]") then
+  // encodes; the fake engine's output is the response content.
   auto result = Post("/v1/chat/completions",
                      R"({"messages":[{"role":"user","content":"hi"}]})");
   ASSERT_FALSE(result.net_err);
-  EXPECT_EQ(result.status, 503);
-  EXPECT_NE(result.body.find("engine not available"), std::string::npos);
+  ASSERT_EQ(result.status, 200) << result.body;
+  EXPECT_NE(result.body.find(R"("content":"ab")"), std::string::npos)
+      << result.body;
+  EXPECT_NE(result.body.find("\"chatcmpl-"), std::string::npos)
+      << result.body;
+}
+
+TEST_F(HttpServerTest, TextCompletionStreamingEndToEnd) {
+  auto result =
+      Post("/v1/completions", R"({"prompt":"ab","stream":true})");
+  ASSERT_FALSE(result.net_err);
+  ASSERT_EQ(result.status, 200) << result.body;
+  // One delta frame with the decoded batch, the finish frame, [DONE].
+  EXPECT_NE(result.body.find("data: ab\n\n"), std::string::npos)
+      << result.body;
+  EXPECT_NE(result.body.find(R"("finish_reason":"stop")"), std::string::npos)
+      << result.body;
+  EXPECT_NE(result.body.find("data: [DONE]"), std::string::npos)
+      << result.body;
+}
+
+TEST_F(HttpServerTest, CompletionWithoutEngineAnswers404) {
+  // A server with no inference service: the completion/embedding routes
+  // are not registered (decision F) while the rest keeps serving.
+  auto pool = TokenizerPool::CreateForTest(
+      {std::make_shared<FakeTokenizer>()}, 8);
+  ASSERT_TRUE(pool.ok()) << pool.status();
+  ServerConfig config = TestConfig(kPort + 2);
+  ServerState state{config.max_inflight_requests};
+  http::HandlerDeps deps;
+  deps.tokenizers = pool->get();
+  deps.engine = nullptr;
+  deps.state = &state;
+  deps.served_model_name = "test-model";
+  deps.default_completion_max_tokens =
+      config.default_completion_max_tokens;
+  http::HttpServer bare(config, http::BuildRoutes(deps), state);
+  std::thread serve([&] { bare.Run(); });
+
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  coro_http_client probe;
+  const std::string base = "http://127.0.0.1:18093";
+  while (probe.get(base + "/health").status != 200 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(20ms);
+  }
+  ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+      << "bare server did not become ready";
+
+  EXPECT_EQ(PostTo(base, "/v1/completions", R"({"prompt":"ab"})").status,
+            404);
+  EXPECT_EQ(
+      PostTo(base, "/v1/chat/completions",
+             R"({"messages":[{"role":"user","content":"hi"}]})")
+          .status,
+      404);
+  EXPECT_EQ(PostTo(base, "/v1/embeddings", R"({"input":"ab"})").status, 404);
+
+  // Non-inference routes are unaffected.
+  EXPECT_EQ(GetFrom(base, "/v1/models").status, 200);
+  EXPECT_EQ(PostTo(base, "/v1/tokenize", R"({"text":"ab"})").status, 200);
+
+  bare.RequestShutdown();
+  serve.join();
 }
 
 TEST_F(HttpServerTest, BadJsonAnswers400) {
