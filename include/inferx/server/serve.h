@@ -47,13 +47,13 @@ struct ServeConfig {
 
 /// \brief Runs the OpenAI-compatible HTTP server until shutdown.
 ///
-/// This is the composition root of the serving stack. Validates the
-/// configuration, then builds the stack in construction order — model
-/// loading (checkpoint weights onto the device, memory profiling, the KV
-/// cache pool, warm-up), the engine client over the scheduler, and the
-/// HTTP frontend — serves until a shutdown signal drains the frontend,
-/// and tears down in reverse: bounded frontend stop, then engine
-/// shutdown.
+/// A thin wrapper over `ServerStack::Create` + `ServerStack::Run`
+/// (docs/server_design.md §10): the stack validates the configuration,
+/// builds the components in construction order — tokenizer pool, engine
+/// core, endpoint handlers with the route table, HTTP frontend — wires
+/// the engine failure hook to the frontend drain, serves until a
+/// shutdown signal drains the frontend, and tears down in reverse
+/// order: bounded frontend stop, then engine shutdown.
 ///
 /// \param config Resolved serving configuration (already environment-merged).
 /// \return       OK after a complete drain and engine shutdown, or the

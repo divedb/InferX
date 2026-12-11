@@ -74,6 +74,11 @@ class EngineCore : public InferenceService {
   ///        to HttpServer::RequestShutdown().
   void SetFailureHook(std::function<void(Status)> on_failure);
 
+  /// \brief Test seam: fires the failure hook exactly as the engine
+  ///        thread will once it exists (once, on a fatal error).
+  ///        Test-only.
+  void FireFailureHookForTest(Status status);
+
   void RequestStop();
   void WaitStopped();
 

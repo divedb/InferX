@@ -400,8 +400,9 @@ Where coroutines are used — and where they are not:
 ## 9. Graceful Shutdown
 
 Triggered by SIGTERM/SIGINT (installed by `Run()`), the engine failure
-hook (`SetFailureHook` → `RequestShutdown()`; wiring pending until the
-engine lands), or an admin endpoint.
+hook (`SetFailureHook` → `ServerStack::RequestShutdown()`, wired since
+Step 4 — the engine thread fires it once the integration lands), or an
+admin endpoint.
 
 ```
 Phase 1: Reject   — ServerState::BeginDrain(): admission fails (503),
@@ -410,71 +411,56 @@ Phase 2: Drain    — in-flight coroutines run to completion; the server
                     polls inflight every 20 ms (drain_timeout cap).
 Phase 3: Quit     — server_.stop() closes remaining connections and
                     joins the IO pool; Run() returns.
-Phase 4: Engine   — RunServe: engine->RequestStop(); WaitStopped();
-                    pools unwind in reverse construction order.
+Phase 4: Engine   — ServerStack::Run, after the frontend drain:
+                    engine->RequestStop(); WaitStopped();
+                    components unwind in reverse construction order.
 ```
-
-(Phase 4 becomes `ServerStack` teardown when Step 4 lands.)
 
 ---
 
-## 10. Composition Root (`RunServe`)
+## 10. Composition Root (`ServerStack`, `RunServe`)
+
+`RunServe` is a thin wrapper; the assembly lives in
+`server_stack.{h,cc}` (Step 4):
 
 ```cpp
 Status RunServe(const ServeConfig& config) {
-  INFERX_RETURN_IF_ERROR(config.Validate());
-
-  // 1. Tokenizer pool.
-  INFERX_ASSIGN_OR_RETURN(
-      auto tokenizers,
-      server::TokenizerPool::Create(config.model,
-                                    config.server.tokenizer_workers,
-                                    config.server.tokenizer_queue_limit));
-
-  // 2. Engine core — pending; until then the completion/embedding
-  //    routes are not registered (404) while
-  //    tokenize/detokenize/models/health serve normally.
-  //    engine->SetFailureHook([&] { server.RequestShutdown(); });
-  server::EngineCore* engine = nullptr;   // an InferenceService
-
-  // 3. Shared serving state: drain phase + in-flight accounting.
-  server::ServerState state{config.server.max_inflight_requests};
-
-  // 4. Route table: BuildRoutes constructs every endpoint handler with
-  //    its narrow dependencies; the Router owns them.
-  server::http::HandlerDeps deps;
-  deps.tokenizers = tokenizers.get();
-  deps.engine = engine;
-  deps.state = &state;
-  deps.served_model_name = config.model.ServedName();
-  deps.default_sampling = config.default_sampling;
-  deps.default_completion_max_tokens =
-      config.server.default_completion_max_tokens;
-  server::http::Router router = server::http::BuildRoutes(deps);
-
-  // 5. HTTP frontend: transport + mounting.
-  server::http::HttpServer http_server(config.server, std::move(router),
-                                       state);
-  INFERX_RETURN_IF_ERROR(http_server.Run());
-
-  // 6. Engine teardown once it exists.
-  return OkStatus();
+  INFERX_ASSIGN_OR_RETURN(auto stack, server::ServerStack::Create(config));
+  return stack->Run();
 }
 ```
 
-(TARGET §12: this function becomes a thin wrapper over
-`ServerStack::Create` + `Run`; the assembly — construction order, the
-failure hook, reverse teardown — moves into `ServerStack`.)
+`ServerStack::Create` validates the config, builds the tokenizer pool,
+the engine (until the integration lands: none — completion routes stay
+unregistered), and hands everything to `BuildRoutes` + `HttpServer`.
+`Impl` members are declared in construction order so destruction runs
+in reverse (frontend → state → engine → tokenizer pool), and the engine
+failure hook is wired:
 
----
+```cpp
+if (engine_) {
+  engine_->SetFailureHook([this](Status status) {
+    INFERX_LOG(ERROR) << "engine failure; draining the frontend: " << status;
+    RequestShutdown();
+  });
+}
+```
+
+`Run()` blocks in the frontend through the drain, then stops the engine
+(`RequestStop` → `WaitStopped`) before the components unwind. The
+public header is pimpl-clean. `CreateForTest(config, tokenizers,
+engine)` assembles a stack over injected components — the
+`server_stack_test` assembly tests drive the failure hook and teardown
+that way.
 
 ## 11. Directory Structure / Dependency Direction
 
 ```
 src/server/
-  serve.cc                       // RunServe composition root.
+  serve.cc                       // RunServe: thin wrapper over ServerStack.
   serving_types.h                // result types, TaskPoster, VocabInfo.
   server_state.h / .cc           // inflight/drain serving state (+ Guard).
+  server_stack.h / .cc           // assembly root: build, wire, run, teardown.
   tokenizer_pool.h / .cc         // encode pool + EncodeAwaitable + decode.
   request_stream.h               // StreamEvent + RequestStream +
                                   //   RequestStreamProducer.
@@ -519,9 +505,9 @@ http/ ──► TokenizerPool ──► Tokenizer (inferx::tokenizer)
 
 This section records the agreed refactor direction. Items marked TARGET
 do not exist yet; each completed step in §13 moves the tree towards them
-and updates the affected sections above. Steps 1–3 have landed: the
-interface sketches below are current except where noted (remaining
-TARGET: `ServerStack`, Step 4; engine integration, Step 5). Everything
+and updates the affected sections above. Steps 1–4 have landed: every
+interface below is current except where noted (remaining TARGET: the
+engine integration, Step 5). Everything
 in §1–§11 that the refactor keeps (RequestStream/TaskPoster protocol,
 coroutine-as-session, tokenizer pool, openai_format,
 dependency-direction rules) is final.
@@ -607,7 +593,8 @@ class HttpServer {
   void RequestShutdown();              // engine failure hook lands here
 };
 
-// src/server/server_stack.h
+// src/server/server_stack.h (landed, Step 4; also CreateForTest over
+// injected components for the assembly tests)
 class ServerStack {
  public:
   static StatusOr<std::unique_ptr<ServerStack>> Create(const ServeConfig&);
@@ -708,10 +695,16 @@ is unchanged unless stated, and this document is updated with it.
   head lacked `format_type::chunked`, so coro_http wrote the default
   "200 OK" body with a Content-Length and clients discarded the chunked
   frames (streaming never worked end-to-end before).
-- [ ] **Step 4** — land `ServerStack` as the assembly root
-  (`Create`/`Run`/`RequestShutdown`); `RunServe` becomes a thin wrapper;
-  the engine failure hook (`SetFailureHook` → `RequestShutdown`) is
-  wired for real.
+- [x] **Step 4** — `ServerStack` landed (`server_stack.{h,cc}`):
+  `Create(ServeConfig)` (validate → build → wire) with a
+  `CreateForTest` seam over injected components; the engine failure
+  hook (`SetFailureHook` → `RequestShutdown`) is wired for real;
+  `Run()` drains the frontend then stops the engine
+  (`RequestStop`/`WaitStopped`); members are declared in construction
+  order for reverse teardown; `RunServe` is a two-line wrapper.
+  `engine_core.h` gained a `FireFailureHookForTest` seam; the new
+  `server_stack_test` covers the no-engine 404s, the stub engine's 500
+  path, and the failure hook draining the frontend (Run returns OK).
 - [ ] **Step 5** — engine integration (a separate track from the
   refactor proper): `EngineCore::Create`'s real engine thread, event
   delivery into `RequestStream`, `Abort` → `Scheduler::AbortRequests`,

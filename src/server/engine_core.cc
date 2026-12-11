@@ -73,6 +73,14 @@ void EngineCore::SetFailureHook(std::function<void(Status)> on_failure) {
   failure_hook_ = std::move(on_failure);
 }
 
+void EngineCore::FireFailureHookForTest(Status status) {
+  // "Invoked once" semantics: the real engine thread will fire and
+  // clear the hook the same way.
+  if (auto hook = std::exchange(failure_hook_, {})) {
+    hook(std::move(status));
+  }
+}
+
 void EngineCore::RequestStop() {
   // TODO(engine): signal the engine thread to exit its loop.
 }

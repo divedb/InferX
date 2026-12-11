@@ -32,3 +32,12 @@ inferx_add_test(
   DEPS inferx::server inferx::yalantinglibs
   LABELS unit
 )
+
+# Assembly-level over ServerStack: construction order, failure-hook
+# wiring, graceful teardown (localhost sockets).
+inferx_add_test(
+  NAME server_stack_test
+  SRCS server_stack_test.cc
+  DEPS inferx::server inferx::yalantinglibs
+  LABELS unit
+)

@@ -10,6 +10,7 @@ inferx_add_library(
   SRCS
     serve.cc
     server_state.cc
+    server_stack.cc
     tokenizer_pool.cc
     engine_core.cc
     http/openai_format.cc
