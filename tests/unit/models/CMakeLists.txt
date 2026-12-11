@@ -54,6 +54,17 @@ inferx_add_test(
   LABELS unit
   GPU
 )
+
+# The MoE expert bank's device-side dispatch (grouped GEMM, no host
+# round-trip) against the host reference loop and an FP32 reference
+# (docs/design_review.md 5.4).
+inferx_add_test(
+  NAME fused_moe_parity_test
+  SRCS fused_moe_parity_test.cc
+  DEPS inferx::models inferx::comm
+  LABELS unit
+  GPU
+)
 inferx_add_test(
   NAME describe_params_test
   SRCS describe_params_test.cc

@@ -2,6 +2,13 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include "cutlass/cutlass.h"
+#include "cutlass/epilogue/thread/linear_combination.h"
+#include "cutlass/gemm/device/gemm_grouped.h"
+#include "cutlass/gemm/kernel/default_gemm_grouped.h"
+#include "cutlass/gemm/threadblock/threadblock_swizzle.h"
+#include "cutlass/layout/matrix.h"
+
 #include "inferx/ops/cuda/moe.h"
 
 namespace inferx::ops::cuda {
@@ -179,6 +186,44 @@ __global__ void ScatterAddKernel(const __nv_bfloat16* __restrict__ expert_rows,
   }
 }
 
+/// One thread per expert: the prefix scan over E <= 512 counters is a
+/// serial loop, microseconds at this size, and keeps the dispatch
+/// entirely on the device (the host scan forced a stream sync).
+__global__ void ExclusiveScanKernel(const int* __restrict__ counts,
+                                    int* __restrict__ offsets, int num_experts) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    int running = 0;
+    offsets[0] = 0;
+    for (int e = 0; e < num_experts; ++e) {
+      running += counts[e];
+      offsets[e + 1] = running;
+    }
+  }
+}
+
+/// Fills the CUTLASS grouped-GEMM problem descriptors from the device-side
+/// dispatch: per expert e, problem {m = counts[e], n, k}, A = x +
+/// offsets[e] * x_stride, B = weights + e * n * w_stride, C = y +
+/// offsets[e] * y_stride. No host round-trip anywhere.
+__global__ void BuildSegmentDescriptorsKernel(
+    const int* __restrict__ counts, const int* __restrict__ offsets,
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ y, int num_experts, int n_cols, int64_t x_stride,
+    int64_t w_stride, int64_t y_stride, int* __restrict__ problems,
+    int64_t* __restrict__ descriptors) {
+  const int e = blockIdx.x * blockDim.x + threadIdx.x;
+  if (e >= num_experts) return;
+  problems[3 * e + 0] = counts[e];  // GemmCoord{m, n, k}
+  problems[3 * e + 1] = n_cols;
+  problems[3 * e + 2] = static_cast<int>(x_stride);
+  descriptors[e] = reinterpret_cast<int64_t>(x + int64_t(offsets[e]) * x_stride);
+  descriptors[num_experts + e] = reinterpret_cast<int64_t>(w + int64_t(e) * n_cols * w_stride);
+  descriptors[2 * num_experts + e] = reinterpret_cast<int64_t>(y + int64_t(offsets[e]) * y_stride);
+  descriptors[3 * num_experts + e] = x_stride;
+  descriptors[4 * num_experts + e] = w_stride;
+  descriptors[5 * num_experts + e] = y_stride;
+}
+
 }  // namespace
 
 Status RouteTokens(OpContext& ctx, const Tensor& hidden, const Tensor& router_weight,
@@ -253,6 +298,107 @@ Status ScatterRoutedOutputs(OpContext& ctx, const Tensor& expert_rows,
       static_cast<const float*>(weights_by_slot.Data()) + begin,
       static_cast<int>(expert_rows.Dim(1)), count, static_cast<__nv_bfloat16*>(out.Data()));
   return CudaStatus(cudaGetLastError(), "scatter routed outputs");
+}
+
+Status ExclusiveScanCounts(OpContext& ctx, const Tensor& counts, Tensor& offsets) {
+  INFERX_RETURN_IF_ERROR(ctx.Runtime().Activate());
+  ExclusiveScanKernel<<<1, 1, 0, ctx.GetStream().As<cudaStream_t>()>>>(
+      static_cast<const int*>(counts.Data()), static_cast<int*>(offsets.Data()),
+      static_cast<int>(counts.Numel()));
+  return CudaStatus(cudaGetLastError(), "exclusive scan");
+}
+
+namespace {
+
+/// The segment-GEMM kernel: CUTLASS's Ampere grouped GEMM. A row-major
+/// [m, k] activation times a column-major [k, n] weight (the checkpoint's
+/// row-major [n, k] expert weight is exactly that, read the other way)
+/// into a row-major [m, n] output. Two stages keep the shared-memory
+/// footprint under the non-opt-in 48 KiB budget (sm_89: 100 KiB/SM,
+/// below the four-stage threshold); the pointer/size arrays are all
+/// device-resident, which is the point (flashinfer's SegmentGEMM wrapper
+/// over the same configuration needs a cutlass/util header the vendored
+/// subset does not ship, hence this direct launch).
+using SegmentGemmKernel = typename cutlass::gemm::kernel::DefaultGemmGrouped<
+    cutlass::bfloat16_t,                    // Element A
+    cutlass::layout::RowMajor,              // Layout A
+    cutlass::ComplexTransform::kNone, 8,    // Granularity A
+    cutlass::bfloat16_t,                    // Element B
+    cutlass::layout::ColumnMajor,           // Layout B (weight)
+    cutlass::ComplexTransform::kNone, 8,    // Granularity B
+    cutlass::bfloat16_t,                    // Element C/D
+    cutlass::layout::RowMajor,              // Layout C/D
+    float,                                  // Accumulator
+    cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+    cutlass::gemm::GemmShape<128, 128, 32>,  // Threadblock shape
+    cutlass::gemm::GemmShape<64, 64, 32>,    // Warp shape
+    cutlass::gemm::GemmShape<16, 8, 16>,     // Instruction shape
+    cutlass::epilogue::thread::LinearCombination<cutlass::bfloat16_t, 8, float, float>,
+    cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle,
+    2>::GemmKernel;
+
+int ThreadblockCount(OpContext& ctx) {
+  int sm_count = 0;
+  if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount,
+                             static_cast<int>(ctx.GetDevice().Index())) != cudaSuccess ||
+      sm_count <= 0) {
+    return 16;  // Conservative fallback if the query fails.
+  }
+  return 2 * sm_count;
+}
+
+}  // namespace
+
+Status SegmentGemm(OpContext& ctx, const Tensor& counts, const Tensor& offsets,
+                   const Tensor& x, const Tensor& weights, Tensor& y, int64_t n,
+                   Tensor& problems, Tensor& descriptors) {
+  INFERX_RETURN_IF_ERROR(ctx.Runtime().Activate());
+  cudaStream_t stream = ctx.GetStream().As<cudaStream_t>();
+  const int experts = static_cast<int>(counts.Numel());
+  const int64_t x_stride = x.Dim(1);
+  const int64_t w_stride = weights.Dim(1);
+  const int64_t y_stride = y.Dim(1);
+
+  BuildSegmentDescriptorsKernel<<<static_cast<uint32_t>((experts + kThreads - 1) / kThreads),
+                                  kThreads, 0, stream>>>(
+      static_cast<const int*>(counts.Data()), static_cast<const int*>(offsets.Data()),
+      static_cast<const __nv_bfloat16*>(x.Data()),
+      static_cast<const __nv_bfloat16*>(weights.Data()),
+      static_cast<__nv_bfloat16*>(y.Data()), experts, static_cast<int>(n), x_stride, w_stride,
+      y_stride, static_cast<int*>(problems.Data()),
+      static_cast<int64_t*>(descriptors.Data()));
+  INFERX_RETURN_IF_ERROR(CudaStatus(cudaGetLastError(), "build segment descriptors"));
+
+  // Descriptor views into the [6E] flat buffer: pointer arrays then
+  // stride arrays, each of length E.
+  auto* desc = static_cast<int64_t*>(descriptors.Data());
+
+  using GemmGrouped = cutlass::gemm::device::GemmGrouped<SegmentGemmKernel>;
+  using EpilogueOutputOp = typename SegmentGemmKernel::Epilogue::OutputOp;
+  typename EpilogueOutputOp::Params epilogue(1.0f, 0.0f);
+  typename GemmGrouped::Arguments args(
+      reinterpret_cast<cutlass::gemm::GemmCoord*>(problems.Data()), experts,
+      ThreadblockCount(ctx), epilogue,
+      reinterpret_cast<cutlass::bfloat16_t**>(desc),
+      reinterpret_cast<cutlass::bfloat16_t**>(desc + experts),
+      reinterpret_cast<cutlass::bfloat16_t**>(desc + 2 * experts),
+      reinterpret_cast<cutlass::bfloat16_t**>(desc + 2 * experts),
+      reinterpret_cast<int64_t*>(desc + 3 * experts),
+      reinterpret_cast<int64_t*>(desc + 4 * experts),
+      reinterpret_cast<int64_t*>(desc + 5 * experts),
+      reinterpret_cast<int64_t*>(desc + 5 * experts));
+
+  GemmGrouped gemm;
+  cutlass::Status status = gemm.initialize(args, /*workspace=*/nullptr, stream);
+  if (status != cutlass::Status::kSuccess) {
+    return InternalError("segment gemm initialize failed: ",
+                         cutlassGetStatusString(status));
+  }
+  status = gemm.run(stream);
+  if (status != cutlass::Status::kSuccess) {
+    return InternalError("segment gemm run failed: ", cutlassGetStatusString(status));
+  }
+  return CudaStatus(cudaGetLastError(), "segment gemm");
 }
 
 }  // namespace inferx::ops::cuda

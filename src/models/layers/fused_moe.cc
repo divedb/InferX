@@ -1,13 +1,37 @@
 #include "inferx/models/layers/fused_moe.h"
 
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "inferx/ops/elementwise.h"
 #include "inferx/ops/linear.h"
 #include "inferx/ops/moe.h"
 
 namespace inferx {
 namespace models {
+
+namespace {
+
+/// \brief Dispatch mode for this layer's forward: device-side
+///        (grouped GEMM over device-resident descriptors) or the host
+///        reference loop.
+///
+/// Default is the device path — it removes the per-layer stream stall
+/// of copying expert counts to the host. INFERX_MOE_DEVICE_DISPATCH=0
+/// falls back to the reference loop (parity baseline, debugging).
+/// Shapes the tensor-op tiles cannot consume (k or n not divisible by
+/// 8) also fall back, decided per call.
+bool UseDeviceDispatch(int64_t hidden, int64_t intermediate) {
+  if (const char* flag = std::getenv("INFERX_MOE_DEVICE_DISPATCH");
+      flag != nullptr && std::string_view(flag) == "0") {
+    return false;
+  }
+  return hidden % 8 == 0 && intermediate % 8 == 0;
+}
+
+}  // namespace
 
 StatusOr<FusedExperts> FusedExperts::Create(int64_t num_experts, int64_t hidden,
                                             int64_t full_intermediate, int64_t tp_size,
@@ -68,39 +92,79 @@ Status FusedExperts::Forward(ops::OpContext& ctx, Allocator& scratch,
   INFERX_ASSIGN_OR_RETURN(
       Tensor expert_rows, Tensor::Empty(act_dtype, Shape({total, hidden}), &scratch));
 
-  // Histogram + host offsets (synchronizes), then slot scatter. The offsets
-  // are the GEMM row counts, which is why they must reach the host.
-  INFERX_ASSIGN_OR_RETURN(
-      std::vector<int64_t> host_offsets,
-      ops::BuildExpertDispatch(ctx, topk_indices, topk_weights, num_experts_, counts,
-                               offsets, cursor, token_rows, weights_by_slot));
-  INFERX_RETURN_IF_ERROR(ops::GatherRoutedTokens(ctx, hidden_states, token_rows, routed));
+  if (UseDeviceDispatch(hidden, intermediate_)) {
+    // ---- Device-side dispatch: no host round-trip -------------------
+    // The offsets stay in device memory; the grouped GEMMs read their
+    // per-expert problem sizes from there (docs/design_review.md §5.4).
+    INFERX_ASSIGN_OR_RETURN(
+        Tensor gate_up_problems,
+        Tensor::Empty(DataType::kInt32, Shape({3 * num_experts_}), &scratch));
+    INFERX_ASSIGN_OR_RETURN(
+        Tensor gate_up_desc,
+        Tensor::Empty(DataType::kInt64, Shape({6 * num_experts_}), &scratch));
+    INFERX_ASSIGN_OR_RETURN(
+        Tensor down_problems,
+        Tensor::Empty(DataType::kInt32, Shape({3 * num_experts_}), &scratch));
+    INFERX_ASSIGN_OR_RETURN(
+        Tensor down_desc, Tensor::Empty(DataType::kInt64, Shape({6 * num_experts_}), &scratch));
 
-  for (int64_t expert = 0; expert < num_experts_; ++expert) {
-    const int64_t begin = host_offsets[expert];
-    const int64_t count = host_offsets[expert + 1] - begin;
-    if (count == 0) continue;
+    INFERX_RETURN_IF_ERROR(ops::BuildExpertDispatchDevice(
+        ctx, topk_indices, topk_weights, num_experts_, counts, offsets, cursor, token_rows,
+        weights_by_slot));
+    INFERX_RETURN_IF_ERROR(ops::GatherRoutedTokens(ctx, hidden_states, token_rows, routed));
 
-    INFERX_ASSIGN_OR_RETURN(Tensor in_rows, routed.Slice(begin, begin + count));
-    INFERX_ASSIGN_OR_RETURN(Tensor fused_rows,
-                            gate_up_out.Slice(begin, begin + count));
-    INFERX_ASSIGN_OR_RETURN(Tensor gated_rows, gated.Slice(begin, begin + count));
-    INFERX_ASSIGN_OR_RETURN(Tensor down_rows, expert_rows.Slice(begin, begin + count));
-
-    // This expert's weight slices: rows [expert * 2I, (expert + 1) * 2I) of
-    // the fused gate/up stack and [expert * H, (expert + 1) * H) of down.
-    INFERX_ASSIGN_OR_RETURN(Tensor gate_up_w,
-                            gate_up_.Slice(expert * 2 * intermediate_,
-                                           (expert + 1) * 2 * intermediate_));
-    INFERX_ASSIGN_OR_RETURN(Tensor down_w,
-                            down_.Slice(expert * hidden, (expert + 1) * hidden));
-
-    INFERX_RETURN_IF_ERROR(ops::Linear(ctx, in_rows, gate_up_w, fused_rows));
+    // routed [total, H] x gate_up stack [E*2I, H] -> gate_up_out [total, 2I].
+    INFERX_RETURN_IF_ERROR(ops::SegmentGemm(ctx, counts, offsets, routed, gate_up_,
+                                            gate_up_out, 2 * intermediate_, gate_up_problems,
+                                            gate_up_desc));
+    // The gated activation is row-wise elementwise, so one call covers the
+    // whole routed batch instead of per-expert slices.
     INFERX_RETURN_IF_ERROR(
-        ops::PackedGatedActivation(ctx, fused_rows, gated_rows, act_));
-    INFERX_RETURN_IF_ERROR(ops::Linear(ctx, gated_rows, down_w, down_rows));
+        ops::PackedGatedActivation(ctx, gate_up_out, gated, act_));
+    // gated [total, I] x down stack [E*H, I] -> expert_rows [total, H].
+    INFERX_RETURN_IF_ERROR(ops::SegmentGemm(ctx, counts, offsets, gated, down_, expert_rows,
+                                            hidden, down_problems, down_desc));
+    // One scatter-add over the whole routed range (the slot layout is
+    // already expert-contiguous).
     INFERX_RETURN_IF_ERROR(ops::ScatterRoutedOutputs(ctx, expert_rows, token_rows,
-                                                     weights_by_slot, begin, count, out));
+                                                     weights_by_slot, 0, total, out));
+  } else {
+    // ---- Host reference loop (parity baseline, fallback) ------------
+    // Histogram + host offsets (synchronizes), then slot scatter. The
+    // offsets are the GEMM row counts, which is why they must reach the
+    // host.
+    INFERX_ASSIGN_OR_RETURN(
+        std::vector<int64_t> host_offsets,
+        ops::BuildExpertDispatch(ctx, topk_indices, topk_weights, num_experts_, counts,
+                                 offsets, cursor, token_rows, weights_by_slot));
+    INFERX_RETURN_IF_ERROR(ops::GatherRoutedTokens(ctx, hidden_states, token_rows, routed));
+
+    for (int64_t expert = 0; expert < num_experts_; ++expert) {
+      const int64_t begin = host_offsets[expert];
+      const int64_t count = host_offsets[expert + 1] - begin;
+      if (count == 0) continue;
+
+      INFERX_ASSIGN_OR_RETURN(Tensor in_rows, routed.Slice(begin, begin + count));
+      INFERX_ASSIGN_OR_RETURN(Tensor fused_rows,
+                              gate_up_out.Slice(begin, begin + count));
+      INFERX_ASSIGN_OR_RETURN(Tensor gated_rows, gated.Slice(begin, begin + count));
+      INFERX_ASSIGN_OR_RETURN(Tensor down_rows, expert_rows.Slice(begin, begin + count));
+
+      // This expert's weight slices: rows [expert * 2I, (expert + 1) * 2I) of
+      // the fused gate/up stack and [expert * H, (expert + 1) * H) of down.
+      INFERX_ASSIGN_OR_RETURN(Tensor gate_up_w,
+                              gate_up_.Slice(expert * 2 * intermediate_,
+                                             (expert + 1) * 2 * intermediate_));
+      INFERX_ASSIGN_OR_RETURN(Tensor down_w,
+                              down_.Slice(expert * hidden, (expert + 1) * hidden));
+
+      INFERX_RETURN_IF_ERROR(ops::Linear(ctx, in_rows, gate_up_w, fused_rows));
+      INFERX_RETURN_IF_ERROR(
+          ops::PackedGatedActivation(ctx, fused_rows, gated_rows, act_));
+      INFERX_RETURN_IF_ERROR(ops::Linear(ctx, gated_rows, down_w, down_rows));
+      INFERX_RETURN_IF_ERROR(ops::ScatterRoutedOutputs(ctx, expert_rows, token_rows,
+                                                       weights_by_slot, begin, count, out));
+    }
   }
 
   // Under TP every rank computed its intermediate shard of each expert, so

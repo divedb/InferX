@@ -336,7 +336,7 @@ for (;;) {
 | 0 | 基线验证与提交：构建 + 全量 ctest + 失败定性 | 护栏 | ~0 行 |
 | 1 | EngineCore 真身：engine 线程 + 命令队列 + OutputProcessor | P0-1 | ~600 行新代码 |
 | 2 | 删除多进程 IPC worker 路径 | P0-2 / P0-3 / P0-4 | −738 行 |
-| 3 | MoE 设备侧 dispatch + grouped GEMM | P1-5（前半） | ~400 行 |
+| 3 | MoE 设备侧 dispatch + grouped GEMM（已完成） | P1-5（前半） | ~420 行 |
 | 4 | 常驻 rank 线程 + event 采样回读 + 去 O(n²) 拷贝 | P1-5（后半）/ P1-6 / P2-10 | ~300 行 |
 | 5 | StreamDetokenizer + max_pending_tokens 背压 | P1-8 | ~250 行 |
 | 6 | Kernel workspace 契约 + CUDA graph（decode-only） | P2-9 | ~350 行 |
@@ -556,7 +556,7 @@ greedy-only、512 token 上限、每 token 一条消息——反正等于重写�
 
 ---
 
-### 5.4 Step 3 — MoE 设备侧 dispatch + grouped GEMM
+### 5.4 Step 3 — MoE 设备侧 dispatch + grouped GEMM（已完成 2026-12-11）
 
 **解决**：P1-5 前半（每层每步一次 D2H 同步）。
 
@@ -578,6 +578,39 @@ greedy-only、512 token 上限、每 token 一条消息——反正等于重写�
 - 新增 `tests/unit/ops/moe_dispatch_parity_test.cc`（GPU）：同一 routed
   输入下 host/device 两路逐 token 比对（bf16 容差）；
 - Qwen3-MoE 小模型输出回归（`tests/integration/models/model_test.cc` 既有）。
+
+**实施结果（2026-12-11，已完成）**：
+
+| 项 | 结果 |
+| --- | --- |
+| 新增/修改 | `moe.h`（ops 层 + cuda 层）+ `moe.cc` / `moe.cu`（设备 scan、描述符构建 kernel、CUTLASS grouped GEMM）+ `fused_moe.cc`（双路径 Forward）+ `fused_moe_parity_test.cc` |
+| 构建 | ✅ 零错误（单架构 sm_89） |
+| 测试 | `fused_moe_parity_test` 2/2：**设备路径 = host 参考循环 = fp32 CPU 参考**（均匀 + 倾斜路由、m=0 空专家、负权重）；dispatch offsets 两路**逐位一致** |
+| 全量回归 | **49 / 53**（基线 +1 新测试；失败集合仍为 4 个已立案问题，零新增） |
+
+路径效果：RouteTokens → dispatch → grouped GEMM → 激活 → grouped GEMM →
+scatter 全程**零 host 往返**——原来每层每步一次的 counts D2H +
+`SynchronizeStream` 只存在于 fallback 路径。激活改为整块一次调用
+（[total, 2I] 逐行元素运算），scatter-add 从每 expert 一次合并为整段一次。
+
+与计划的偏差（记录在案）：
+
+- **GEMM 桥接的选型**：计划优先 flashinfer 的 SegmentGEMM 包装，但
+  vendored cutlass 子集缺 `cutlass/util/`（其 `cutlass_utils.cuh` 依赖
+  `util/command_line.h`）→ **直接 launch CUTLASS Ampere
+  `GemmGrouped`**（与 flashinfer 同配置：128×128×32 tile、2 stages——
+  sm_89 的 100 KiB/SM smem 低于 4-stage 阈值；threadblock 数 = 2×SM）。
+  `cublasGemmGroupedBatchedEx` 评估后排除：其 m/n/k/ld 数组在
+  **host 侧**，D2H 同步会原样保留；
+- **开关**：计划挂 `ExecutionConfig`，但该配置未穿透到模型层
+  （Forward 链路无此参数），按 `INFERX_EXPERIMENTAL_DECODE_LINEAR`
+  先例改为环境变量 `INFERX_MOE_DEVICE_DISPATCH`（默认开启，`=0`
+  回退参考路径），每次调用读取；k/n 非 8 整除时自动回退
+  （tensor-op 对齐约束）；
+- **测试位置**：parity 测试落在 `tests/unit/models/`
+  （`fused_moe_parity_test.cc`，FusedExperts 所在层）而非计划的
+  `tests/unit/ops/`——覆盖 dispatch 原语 + 专家库数值两端；
+  Qwen3-MoE 小模型回归因本机无权重顺延（同 Step 1 记录）。
 
 ---
 

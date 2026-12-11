@@ -51,6 +51,37 @@ StatusOr<std::vector<int64_t>> BuildExpertDispatch(
     int64_t num_experts, Tensor& counts, Tensor& offsets, Tensor& cursor, Tensor& token_rows,
     Tensor& weights_by_slot);
 
+/// \brief Builds the expert dispatch entirely on the device.
+///
+/// Histogram, exclusive scan, and slot scatter with no host round-trip:
+/// the per-expert offsets stay in device memory (the grouped GEMM reads
+/// them from there). This is the sync-free replacement for
+/// BuildExpertDispatch, whose counts-to-host copy stalled the stream
+/// once per MoE layer per step (docs/design_review.md §5.4).
+///
+/// \return OK; the offsets are read from the `offsets` tensor.
+Status BuildExpertDispatchDevice(OpContext& ctx, const Tensor& topk_indices,
+                                 const Tensor& topk_weights, int64_t num_experts,
+                                 Tensor& counts, Tensor& offsets, Tensor& cursor,
+                                 Tensor& token_rows, Tensor& weights_by_slot);
+
+/// \brief One grouped GEMM over the routed rows: for expert e, rows
+///        [offsets[e], offsets[e+1]) of `x` times weight rows
+///        [e*n, (e+1)*n) of `weights` land in `y` at the same row
+///        offsets. Descriptors are built on the device from `counts`
+///        and `offsets` — no host sync.
+///
+/// \param counts, offsets  Device int32 tensors from the dispatch.
+/// \param x                [>= total, k] bf16 activations.
+/// \param weights          [num_experts * n, k] bf16 expert stack.
+/// \param y                [>= total, n] bf16 outputs.
+/// \param n                Per-expert output columns.
+/// \param problems         Scratch [3 * num_experts] int32.
+/// \param descriptors      Scratch [6 * num_experts] int64.
+Status SegmentGemm(OpContext& ctx, const Tensor& counts, const Tensor& offsets,
+                   const Tensor& x, const Tensor& weights, Tensor& y, int64_t n,
+                   Tensor& problems, Tensor& descriptors);
+
 /// \brief Gathers rows for expert execution: out[i] <- hidden[token_rows[i]].
 Status GatherRoutedTokens(OpContext& ctx, const Tensor& hidden, const Tensor& token_rows,
                           Tensor& out);

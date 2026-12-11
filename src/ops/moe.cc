@@ -105,6 +105,59 @@ StatusOr<std::vector<int64_t>> BuildExpertDispatch(
   return host_offsets;
 }
 
+Status BuildExpertDispatchDevice(OpContext& ctx, const Tensor& topk_indices,
+                                 const Tensor& topk_weights, int64_t num_experts,
+                                 Tensor& counts, Tensor& offsets, Tensor& cursor,
+                                 Tensor& token_rows, Tensor& weights_by_slot) {
+  const int64_t total = topk_indices.Numel();
+  if (counts.Numel() != num_experts || offsets.Numel() != num_experts + 1 ||
+      cursor.Numel() != num_experts || token_rows.Numel() != total ||
+      weights_by_slot.Numel() != total) {
+    return InvalidArgumentError("dispatch buffers disagree with the routed batch");
+  }
+  if (!ctx.GetDevice().IsCuda()) {
+    return UnimplementedError("device-side expert dispatch requires CUDA");
+  }
+  // Histogram -> device exclusive scan -> slot scatter: the offsets never
+  // leave the device, so nothing between RouteTokens and the grouped GEMM
+  // can stall the stream.
+  INFERX_RETURN_IF_ERROR(cuda::ExpertHistogram(ctx, topk_indices, num_experts, counts));
+  INFERX_RETURN_IF_ERROR(cuda::ExclusiveScanCounts(ctx, counts, offsets));
+  return cuda::ScatterSlots(ctx, topk_indices, topk_weights, offsets, cursor, token_rows,
+                            weights_by_slot);
+}
+
+Status SegmentGemm(OpContext& ctx, const Tensor& counts, const Tensor& offsets,
+                   const Tensor& x, const Tensor& weights, Tensor& y, int64_t n,
+                   Tensor& problems, Tensor& descriptors) {
+  const int64_t experts = counts.Numel();
+  if (experts == 0 || n <= 0) {
+    return InvalidArgumentError("segment gemm needs experts and output columns");
+  }
+  if (x.Rank() != 2 || weights.Rank() != 2 || y.Rank() != 2 ||
+      weights.Dim(0) != experts * n || weights.Dim(1) != x.Dim(1) ||
+      y.Dim(1) != n || x.GetDataType() != DataType::kBFloat16 ||
+      weights.GetDataType() != DataType::kBFloat16 || y.GetDataType() != DataType::kBFloat16) {
+    return InvalidArgumentError("segment gemm expects [rows, k] activations, [E*n, k] weights, "
+                                "[rows, n] outputs, all bfloat16");
+  }
+  if (problems.Numel() != 3 * experts || descriptors.Numel() != 6 * experts ||
+      problems.GetDataType() != DataType::kInt32 ||
+      descriptors.GetDataType() != DataType::kInt64) {
+    return InvalidArgumentError("segment gemm descriptor scratch disagrees with the expert count");
+  }
+  // The tensor-op GEMM path consumes bf16 tiles of 8 elements; smaller
+  // extents fall back to the reference host loop in the caller.
+  if (x.Dim(1) % 8 != 0 || n % 8 != 0) {
+    return UnimplementedError("segment gemm requires k and n divisible by 8, got k=",
+                              x.Dim(1), " n=", n);
+  }
+  if (!ctx.GetDevice().IsCuda()) {
+    return UnimplementedError("segment gemm requires CUDA");
+  }
+  return cuda::SegmentGemm(ctx, counts, offsets, x, weights, y, n, problems, descriptors);
+}
+
 Status GatherRoutedTokens(OpContext& ctx, const Tensor& hidden, const Tensor& token_rows,
                           Tensor& out) {
   if (hidden.Rank() != 2 || token_rows.Rank() != 1 || out.Rank() != 2 ||
