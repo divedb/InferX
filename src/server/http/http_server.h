@@ -45,7 +45,9 @@ class HttpServer {
   ///        mounting.
   ///
   /// \param config Transport, auth, limits, and timeouts; validated by
-  ///               Run() (constructors cannot return a Status).
+  ///               the CLI/config layer (and ServerStack::Create)
+  ///               before construction — asserted here in checked
+  ///               builds, not re-validated at runtime.
   /// \param router The route table to mount; moved in — its handlers
   ///               live with the frontend afterwards.
   /// \param state  Shared serving state (drain phase, in-flight
@@ -62,11 +64,11 @@ class HttpServer {
   ///
   /// Blocks in the coro_http accept loop until a graceful drain
   /// finishes, triggered by SIGINT/SIGTERM, Shutdown(), or the engine
-  /// failure hook. Construction and validation errors are reported
-  /// here instead of starting the server.
+  /// failure hook. The configuration is assumed valid (validated by
+  /// the CLI/config layer before construction; see the constructor).
   ///
-  /// \return OK after a complete drain, or the construction/validation
-  ///         error when the configuration was rejected.
+  /// \return OK after a complete drain, or the transport error from
+  ///         the accept loop.
   [[nodiscard]] Status Run();
 
   /// \brief Requests a graceful shutdown of the frontend.

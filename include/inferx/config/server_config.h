@@ -57,9 +57,14 @@ struct ServerConfig {
   /// EXAMPLE: "header_limit": 16384
   std::size_t header_limit = 16 * 1024;
 
-  /// Maximum request body bytes; larger is rejected with 413.
-  /// EXAMPLE: "body_limit": 4194304
-  std::size_t body_limit = 4 * 1024 * 1024;
+  /// Maximum request body bytes; larger is rejected with 413. Sized
+  /// for agent traffic — long-context prompts plus tool schemas (a
+  /// 1M-token prompt is 4-6 MB of JSON by itself) and, later,
+  /// multimodal content — which the old 4 MiB default already
+  /// rejected. coro_http itself is uncapped (INT64_MAX): this field
+  /// is the deliberate DoS bound.
+  /// EXAMPLE: "body_limit": 33554432
+  std::size_t body_limit = 32 * 1024 * 1024;
 
   /// Hard per-request cap on tokens buffered between the engine and the
   /// HTTP writer; overflow cancels the request as a slow client.

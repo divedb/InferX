@@ -1,6 +1,7 @@
 #include "http/http_server.h"
 
 #include <atomic>
+#include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <memory>
@@ -96,12 +97,11 @@ class HttpServer::Impl {
         router_(std::move(router)),
         state_(state),
         server_(config_.io_threads, config_.api.port, config_.api.host) {
-    // Construction errors are reported by Run() — constructors cannot
-    // return a Status.
-    if (Status status = config_.Validate(); !status.ok()) {
-      init_status_ = status;
-      return;
-    }
+    // The configuration is validated by the CLI/config layer (and
+    // ServerStack::Create) before construction; this assert is the
+    // checked-build invariant, not a validation path. Constructors
+    // cannot return a Status.
+    assert(config_.Validate().ok());
     ConfigureTransport();
     MountRoutes();
   }
@@ -111,8 +111,6 @@ class HttpServer::Impl {
   }
 
   Status Run() {
-    if (!init_status_.ok()) return init_status_;
-
     // Signal watcher: asio signal_set on a dedicated io_context/thread;
     // both SIGINT and SIGTERM trigger a graceful drain.
     asio::io_context signal_ctx;
@@ -156,20 +154,32 @@ class HttpServer::Impl {
   }
 
  private:
-  /// Transport-level configuration. Not mapped here: header_read and
-  /// body_read timeouts have no coro_http setter; queue_wait/request/
-  /// stream_write timeouts belong to the engine request lifecycle (armed
-  /// via TaskPoster); max_connections has no coro_http cap (connection
-  /// growth is bounded by max_inflight_requests instead).
+  /// Transport-level configuration, grounded in coro_http's semantics
+  /// (defaults in brackets):
+  ///
+  /// - Body cap [INT64_MAX, i.e. uncapped]: body_limit is our
+  ///   deliberate DoS bound (ServerConfig::body_limit).
+  /// - Idle timeout [disabled]: coro_http never starts the idle check
+  ///   unless set_timeout_duration(> 0) is called — setting it is what
+  ///   enables keep-alive reclamation at all. Floored at
+  ///   request_timeout: the connection layer cannot tell "idle between
+  ///   requests" from "busy generating with no outbound writes", and a
+  ///   buffered generation can run for minutes without a write.
+  /// - Check period [15 s]: the idle timer re-arms every
+  ///   check_duration_ and stop() does not cancel the pending wait
+  ///   (stop_timer_ is only observed at expiry), so the pending period
+  ///   bounds the post-drain shutdown latency — 1 s keeps every
+  ///   shutdown fast without changing reclamation at a 600 s threshold.
+  ///   Order matters: check_duration_ must be set before the timer
+  ///   arms (set_timeout_duration starts it).
+  /// - Not mapped here: header_read and body_read timeouts (no
+  ///   coro_http setter); queue_wait/request/stream_write timeouts
+  ///   belong to the engine request lifecycle (armed via TaskPoster);
+  ///   max_connections has no coro_http cap (connection growth is
+  ///   bounded by max_inflight_requests instead).
   void ConfigureTransport() {
     server_.set_max_http_body_size(
         static_cast<std::int64_t>(config_.body_limit));
-    // coro_http's idle check is time-since-last-read/write; a long
-    // prefill with no outbound writes must not trip it, so floor the
-    // keepalive timeout at the request timeout. The check re-arms on a
-    // fixed period and stop() only flags it (no cancel), so keep the
-    // period short — it bounds the final stop() wait. Order matters:
-    // the duration must be set before the timer arms.
     server_.set_check_duration(std::chrono::seconds(1));
     server_.set_timeout_duration(
         std::max(config_.keepalive_idle_timeout, config_.request_timeout));
@@ -191,11 +201,9 @@ class HttpServer::Impl {
   }
 
   void MountRoutes() {
-    if (router_.entries().empty()) {
-      init_status_ =
-          InvalidArgumentError("HttpServer: route table must not be empty");
-      return;
-    }
+    // Invariants guaranteed by the assembly (routes.cc): a non-empty
+    // table of GET/POST entries. Asserted, not runtime-validated.
+    assert(!router_.entries().empty());
     BearerAuthAspect auth{config_.api.api_keys, config_.header_limit};
     for (const Router::Entry& entry : router_.entries()) {
       switch (entry.method) {
@@ -206,9 +214,8 @@ class HttpServer::Impl {
           MountOne<cin::http_method::POST>(entry, auth);
           break;
         default:
-          init_status_ = InvalidArgumentError(
-              "HttpServer: unsupported route method for ", entry.path);
-          return;
+          assert(false && "HttpServer: unsupported route method");
+          break;
       }
     }
   }
@@ -221,7 +228,6 @@ class HttpServer::Impl {
   Router router_;
   ServerState& state_;
   cin::coro_http_server server_;
-  Status init_status_ = OkStatus();
   std::atomic<bool> shutdown_started_{false};
   std::thread shutdown_thread_;
 };
