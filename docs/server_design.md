@@ -221,8 +221,8 @@ headers.
 
 ```cpp
 HttpServer server(std::move(server_config), std::move(router), state);
-server.Run();               // blocks until shutdown drains and quits
-server.RequestShutdown();   // external drain trigger
+server.Run();       // blocks until shutdown drains and quits
+server.Shutdown();  // external drain trigger
 ```
 
 - The constructor wires transport configuration and mounts the
@@ -370,7 +370,7 @@ stream completion.
   `ServerState`'s
   atomics (in-flight count, drain flag) are the only cross-request
   mutable serving state.
-- `HttpServer::RequestShutdown`, `InferenceService` methods:
+- `HttpServer::Shutdown`, `InferenceService` methods:
   thread-safe.
 
 ---
@@ -531,7 +531,7 @@ dependency-direction rules) is final.
 | Component | Owns | Never sees |
 |---|---|---|
 | `ServerStack` | component creation (StatusOr factories), wiring, engine-failure → frontend-drain hook, reverse-order teardown | endpoint logic |
-| `HttpServer` | transport: listen, IO threads, limits, keepalive, signals, `Run`/`RequestShutdown`, Router mounting, drain orchestration via `ServerState` | route content, business logic |
+| `HttpServer` | transport: listen, IO threads, limits, keepalive, signals, `Run`/`Shutdown`, Router mounting, drain orchestration via `ServerState` | route content, business logic |
 | `Router` | route table + handler registry (owns `unique_ptr<HttpHandler>`); per-route auth flag | handler construction arguments |
 | `XxxHttpHandler` | one endpoint; coroutine-as-session; SSE write-back | admission counters, drain phase |
 | `ServerState` | inflight count, drain phase, `Admit()`/`BeginDrain()`, RAII `Guard` | — |
@@ -595,7 +595,7 @@ class HttpServer {
  public:
   HttpServer(ServerConfig config, Router router, ServerState& state);
   [[nodiscard]] Status Run();          // signals + accept + drain
-  void RequestShutdown();              // engine failure hook lands here
+  void Shutdown();                     // engine failure hook lands here
 };
 
 // src/server/server_stack.h (landed, Step 4; also CreateForTest over

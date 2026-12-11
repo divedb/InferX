@@ -26,27 +26,31 @@ namespace inferx::server::http {
 /// Usage:
 /// \code
 ///   HttpServer server(std::move(server_config), std::move(router), state);
-///   server.Run();   // blocks until shutdown drains and quits
+///   server.Run();       // blocks until shutdown drains and quits
+///   server.Shutdown();  // external drain trigger
 /// \endcode
 ///
 /// The constructor wires transport configuration and mounts the
 /// Router's route table (bearer auth on entries that ask for it).
 /// Run() installs the SIGTERM/SIGINT handlers (both trigger a graceful
 /// drain) and blocks in the coro_http server's accept loop.
-/// RequestShutdown() is the external drain trigger (engine failure
-/// hook, admin endpoint).
+/// Shutdown() is the external drain trigger (engine failure hook,
+/// admin endpoint).
 ///
 /// Implementation detail is fully hidden (pimpl): this header — and
 /// anything that includes it — sees no coro_http/asio types.
 class HttpServer {
  public:
-  /// \brief Wires the frontend.
+  /// \brief Wires the frontend: transport configuration plus route
+  ///        mounting.
   ///
-  /// \param config Transport, auth, limits, and timeouts.
-  /// \param router The route table to mount (moved in).
+  /// \param config Transport, auth, limits, and timeouts; validated by
+  ///               Run() (constructors cannot return a Status).
+  /// \param router The route table to mount; moved in — its handlers
+  ///               live with the frontend afterwards.
   /// \param state  Shared serving state (drain phase, in-flight
-  ///               accounting); must outlive the server — admission
-  ///               and drain coordination run through it.
+  ///               accounting); referenced, must outlive the server —
+  ///               admission and drain coordination run through it.
   HttpServer(ServerConfig config, Router router, ServerState& state);
 
   ~HttpServer();
@@ -54,14 +58,26 @@ class HttpServer {
   HttpServer(const HttpServer&) = delete;
   HttpServer& operator=(const HttpServer&) = delete;
 
-  /// \brief Installs signal handlers and serves until shutdown. Returns
-  ///        the construction/validation error without starting if the
-  ///        configuration was rejected.
+  /// \brief Installs the signal handlers and serves until shutdown.
+  ///
+  /// Blocks in the coro_http accept loop until a graceful drain
+  /// finishes, triggered by SIGINT/SIGTERM, Shutdown(), or the engine
+  /// failure hook. Construction and validation errors are reported
+  /// here instead of starting the server.
+  ///
+  /// \return OK after a complete drain, or the construction/validation
+  ///         error when the configuration was rejected.
   [[nodiscard]] Status Run();
 
-  /// \brief Thread-safe, idempotent. Rejects new work, waits (up to
-  ///        drain_timeout) for in-flight requests, then quits the loop.
-  void RequestShutdown();
+  /// \brief Requests a graceful shutdown of the frontend.
+  ///
+  /// Rejects new work, waits (up to drain_timeout) for in-flight
+  /// requests, then quits the accept loop so Run() returns. Safe from
+  /// any thread; idempotent.
+  ///
+  /// \return None — the drain runs on its own thread; Run() returns
+  ///         once the server has stopped.
+  void Shutdown();
 
  private:
   class Impl;

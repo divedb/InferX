@@ -71,7 +71,7 @@ class HttpServerTest : public ::testing::Test {
   }
 
   void TearDown() override {
-    server_->RequestShutdown();
+    server_->Shutdown();
     if (serve_thread_.joinable()) serve_thread_.join();
     EXPECT_TRUE(run_status_.ok()) << run_status_;
     server_.reset();
@@ -265,7 +265,7 @@ TEST_F(HttpServerTest, CompletionWithoutEngineAnswers404) {
   EXPECT_EQ(GetFrom(base, "/v1/models").status, 200);
   EXPECT_EQ(PostTo(base, "/v1/tokenize", R"({"text":"ab"})").status, 200);
 
-  bare.RequestShutdown();
+  bare.Shutdown();
   serve.join();
 }
 
@@ -322,7 +322,7 @@ TEST_F(HttpServerTest, BearerAuthRejectsAndAccepts) {
   coro_http_client probe2;
   EXPECT_EQ(probe2.get(base + "/health").status, 200);
 
-  authed.RequestShutdown();
+  authed.Shutdown();
   serve.join();
 }
 

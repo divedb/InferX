@@ -70,7 +70,7 @@ class EngineCore : public InferenceService {
 
   /// \brief Engine failure hook: invoked once, from the engine thread,
   ///        when a fatal engine error forces shutdown. ServerStack wires
-  ///        it to HttpServer::RequestShutdown().
+  ///        it to HttpServer::Shutdown().
   void SetFailureHook(std::function<void(Status)> on_failure);
 
   /// \brief Test seam: fires the failure hook exactly as the engine

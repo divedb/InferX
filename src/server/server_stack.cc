@@ -75,7 +75,7 @@ Status ServerStack::Impl::Run() {
 }
 
 void ServerStack::Impl::RequestShutdown() {
-  http_server_->RequestShutdown();
+  http_server_->Shutdown();
 }
 
 StatusOr<std::unique_ptr<ServerStack>> ServerStack::Create(

@@ -118,7 +118,7 @@ class HttpServer::Impl {
     asio::io_context signal_ctx;
     asio::signal_set signals(signal_ctx, SIGINT, SIGTERM);
     signals.async_wait(
-        [impl = this](const std::error_code&, int) { impl->RequestShutdown(); });
+        [impl = this](const std::error_code&, int) { impl->Shutdown(); });
     std::thread signal_thread([&signal_ctx] { signal_ctx.run(); });
 
     const std::error_code ec = server_.sync_start();  // Blocks until stop().
@@ -138,7 +138,7 @@ class HttpServer::Impl {
   /// drain_timeout) for in-flight coroutines, then stop the server (the
   /// stop closes remaining connections and joins the IO pool — safe only
   /// after the drain, hence the ordering).
-  void RequestShutdown() {
+  void Shutdown() {
     bool expected = false;
     if (!shutdown_started_.compare_exchange_strong(expected, true)) return;
     state_.BeginDrain();
@@ -213,6 +213,10 @@ class HttpServer::Impl {
     }
   }
 
+  // Declaration order is a lifetime invariant: destruction runs in
+  // reverse, so server_ (which joins the IO pool) dies BEFORE router_
+  // (which owns the handlers the mounted routes invoke). Never declare
+  // router_ after server_.
   ServerConfig config_;
   Router router_;
   ServerState& state_;
@@ -230,6 +234,6 @@ HttpServer::~HttpServer() = default;
 
 Status HttpServer::Run() { return impl_->Run(); }
 
-void HttpServer::RequestShutdown() { impl_->RequestShutdown(); }
+void HttpServer::Shutdown() { impl_->Shutdown(); }
 
 }  // namespace inferx::server::http
