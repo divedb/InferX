@@ -4,7 +4,6 @@
 #include <utility>
 
 #include "inferx/core/logging.h"
-#include "server/http/handlers.h"
 #include "server/http/http_server.h"
 #include "server/http/routes.h"
 #include "server/server_state.h"
@@ -50,13 +49,18 @@ Status RunServe(const ServeConfig& config) {
   //    shared by the handlers (admission) and the frontend (drain).
   server::ServerState state{config.server.max_inflight_requests};
 
-  // 4. Endpoint handlers: the composition root owns them (the frontend
-  //    no longer constructs them); BuildRoutes binds the endpoints to
-  //    paths behind bearer auth.
-  server::http::Handlers handlers(config.server, tokenizers.get(), engine,
-                                  config.model.ServedName(),
-                                  config.default_sampling, state);
-  server::http::Router router = server::http::BuildRoutes(handlers);
+  // 4. Route table: BuildRoutes constructs every endpoint handler with
+  //    its narrow dependencies; the Router owns them (Step 2 — the
+  //    composition root no longer sees individual handler classes).
+  server::http::HandlerDeps deps;
+  deps.tokenizers = tokenizers.get();
+  deps.engine = engine;
+  deps.state = &state;
+  deps.served_model_name = config.model.ServedName();
+  deps.default_sampling = config.default_sampling;
+  deps.default_completion_max_tokens =
+      config.server.default_completion_max_tokens;
+  server::http::Router router = server::http::BuildRoutes(deps);
 
   // 5. HTTP frontend: transport configuration plus route mounting;
   //    Run() installs signal handlers and blocks until a graceful

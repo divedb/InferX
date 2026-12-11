@@ -222,7 +222,7 @@ server.RequestShutdown();   // external drain trigger
   Router's route table (bearer auth on entries that ask for it). The
   four business parameters the pre-refactor constructor took
   (tokenizers, engine, served name, sampling defaults) moved to
-  `Handlers` construction at the composition root (§10).
+  endpoint-handler construction inside `BuildRoutes` (§5.4, §10).
 - `Run()` installs SIGTERM/SIGINT handlers (asio signal_set on a
   dedicated thread; both trigger a graceful drain) and blocks in
   coro_http's accept loop (`sync_start`). Construction/validation
@@ -237,15 +237,18 @@ server.RequestShutdown();   // external drain trigger
   coro_http setter; connection growth is bounded by
   `max_inflight_requests` instead.
 
-### 5.2 Handlers (`handlers.{h,cc}`)
+### 5.2 Endpoint handlers (`*_handler.{h,cc}`)
 
-One class, one coroutine per endpoint (the sessions). Completion flow
-(chat and text share one templated body):
+One `HttpHandler` subclass per endpoint over the base interface
+(`http_handler.h`); the Router owns the instances and routes.cc
+registers them (§5.4). Chat and text completions share one flow —
+`RunCompletionFlow<Rpc>` in `completion_handler.h`, a class template
+per Rpc type:
 
 ```
 parse (400 on bad JSON)
 engine null? → 503                     (TARGET: route unregistered → 404)
-InflightGuard (drain-aware admission against max_inflight_requests)
+ServerState::Guard (drain-aware admission against max_inflight_requests)
 BuildSamplingParams(rpc, defaults, VocabInfo)   → 400
 co_await pool->EncodeAsync(job, poster)         → 503/400
 prompt + max_tokens vs model_max_len            → 400
@@ -262,14 +265,22 @@ else:
     accumulate token ids, decode once, JSON response
 ```
 
-- `/v1/tokenize` — the same encode path without the engine (ungated
+- `ChatCompletionsHttpHandler` / `TextCompletionsHttpHandler` —
+  `CompletionHttpHandler<openai::ChatCompletionRpc|TextCompletionRpc>`;
+  each holds a `CompletionDeps` (state, tokenizers, engine, served
+  name, sampling defaults, VocabInfo, default max_tokens).
+- `TokenizeHttpHandler` — the encode path without the engine (ungated
   inflight slot: tracked for draining, not admission-limited).
-- `/v1/detokenize` — synchronous, per-thread decode instance.
-- `/v1/embeddings` — encode, submit, one terminal carrying the vector;
-  engine null → 404 today.
-- `/v1/models`, `/health`, `/metrics` — synchronous. `/metrics` sits
-  behind auth like the rest of `/v1`; `/health` stays open for probes
-  and answers 503 while draining.
+- `DetokenizeHttpHandler` — synchronous, per-thread decode instance.
+- `EmbeddingHttpHandler` — encode, submit, one terminal carrying the
+  vector; engine null → 404 today.
+- `ModelsHttpHandler` / `HealthHttpHandler` / `MetricsHttpHandler`
+  (`system_handler.{h,cc}`) — coroutine bodies over synchronous logic.
+  `/metrics` sits behind auth like the rest of `/v1`; `/health` stays
+  open for probes and answers 503 while draining.
+- Shared response helpers (`respond.{h,cc}`: JSON/error bodies,
+  status-code mapping) and the `TaskPoster` factory (`task_poster.h`)
+  are framework-level utilities all handlers use.
 - Streaming writes go straight through the connection's chunked writer
   (`conn->write_chunked`), every write awaited — a slow client suspends
   the handler, a dead one fails the write. There is no SseWriter class
@@ -285,6 +296,16 @@ transport policy, not endpoint logic), attached per route as a
 coro_http aspect: empty key list disables auth; an approximated
 header-size cap answers 431; wrong/missing bearer keys answer 401 with
 `WWW-Authenticate`. `/health` stays open.
+
+### 5.4 Router and route registration (`router.h`, `routes.{h,cc}`)
+
+`Router` owns the endpoint handlers (`unique_ptr<HttpHandler>`) and
+exposes the route entries — method, path, require_auth, and a uniform
+invoke function wrapping `Handle` — which HttpServer mounts
+(§5.1). Registration is explicit: `BuildRoutes(const HandlerDeps&)`
+constructs each handler with its narrow dependencies (routes.cc is the
+one place that knows the endpoint set) and returns the assembled
+table. The composition root never sees individual handler classes.
 
 ---
 
@@ -337,7 +358,8 @@ completion.
 - `RequestStream::State`: one mutex guards the event queue and waiter.
 - `HFTokenizer`: NOT thread-safe — one instance per worker and one per
   IO thread (lazy), never shared on the `Create()` path.
-- Handlers: each request coroutine runs on its IO loop; `ServerState`'s
+- Endpoint handlers: each request coroutine runs on its IO loop;
+  `ServerState`'s
   atomics (in-flight count, drain flag) are the only cross-request
   mutable serving state.
 - `HttpServer::RequestShutdown`, `EngineCore::AllocateId/Abort`:
@@ -411,11 +433,17 @@ Status RunServe(const ServeConfig& config) {
   // 3. Shared serving state: drain phase + in-flight accounting.
   server::ServerState state{config.server.max_inflight_requests};
 
-  // 4. Endpoint handlers + route table (composition-root owned).
-  server::http::Handlers handlers(config.server, tokenizers.get(), engine,
-                                  config.model.ServedName(),
-                                  config.default_sampling, state);
-  server::http::Router router = server::http::BuildRoutes(handlers);
+  // 4. Route table: BuildRoutes constructs every endpoint handler with
+  //    its narrow dependencies; the Router owns them.
+  server::http::HandlerDeps deps;
+  deps.tokenizers = tokenizers.get();
+  deps.engine = engine;
+  deps.state = &state;
+  deps.served_model_name = config.model.ServedName();
+  deps.default_sampling = config.default_sampling;
+  deps.default_completion_max_tokens =
+      config.server.default_completion_max_tokens;
+  server::http::Router router = server::http::BuildRoutes(deps);
 
   // 5. HTTP frontend: transport + mounting.
   server::http::HttpServer http_server(config.server, std::move(router),
@@ -445,9 +473,17 @@ src/server/
   http/
     http_server.h / .cc          // pimpl frontend: transport + mounting
                                   //   (+ BearerAuthAspect, mount-time).
-    router.h                     // route table (v1: function entries).
-    routes.h / .cc               // BuildRoutes: the standard table.
-    handlers.h / .cc             // endpoint coroutines (Step 2 splits it).
+    http_handler.h               // endpoint base interface.
+    router.h                     // route table + handler ownership.
+    routes.h / .cc               // BuildRoutes: HandlerDeps → the table.
+    completion_handler.h         // CompletionHttpHandler<Rpc> (chat/text)
+                                  //   + the shared completion flow.
+    tokenize_handler.h / .cc     // /v1/tokenize.
+    detokenize_handler.h / .cc   // /v1/detokenize.
+    embedding_handler.h / .cc    // /v1/embeddings.
+    system_handler.h / .cc       // /v1/models, /health, /metrics.
+    respond.h / .cc              // shared response/error helpers.
+    task_poster.h                // TaskPoster factory over coro_io.
     openai_format.h / .cc        // OpenAI JSON parse/format (pure).
 include/inferx/server/serve.h    // ServeConfig + RunServe declaration.
 ```
@@ -569,9 +605,9 @@ class ServerStack {
 
 `RequestStream`, `StreamEvent`, and `TaskPoster` are kept exactly as
 today (the stream moves to its own header when the interface split
-lands). Router v1 (Step 1) is a plain function table; v2 (Step 2) owns
-`HttpHandler` instances — `HttpServer`'s mounting code is identical
-across both.
+lands). The Router owns its handlers (`unique_ptr<HttpHandler>`) and
+wraps each into a uniform invoke entry; HttpServer's mounting code is
+the plain entry loop either way.
 
 ### 12.4 Engine integration path (Step 5 track)
 
@@ -638,10 +674,14 @@ is unchanged unless stated, and this document is updated with it.
   buffer, but the helpers destroyed the client before returning —
   `TokenizeEndToEnd` read freed memory; the helpers now return an
   owned `HttpResult`).
-- [ ] **Step 2** — split `Handlers` into per-endpoint `XxxHttpHandler`
+- [x] **Step 2** — split `Handlers` into per-endpoint `XxxHttpHandler`
   classes over the `HttpHandler` base; Router v2 owns handlers; GET
-  endpoints become coroutines; Chat/Text share the completion-flow
-  template.
+  endpoints became coroutines; Chat/Text share the completion-flow
+  template (`completion_handler.h`); shared response helpers and the
+  TaskPoster factory extracted (`respond.{h,cc}`, `task_poster.h`);
+  `handlers.{h,cc}` deleted; the composition root builds the table via
+  `BuildRoutes(HandlerDeps)` and no longer sees individual handler
+  classes.
 - [ ] **Step 3** — introduce `InferenceService` + `GenerateRequest`;
   `EngineCore` implements the interface; the serving boundary stops
   including `inferx/engine/request.h`; completion/embedding routes are

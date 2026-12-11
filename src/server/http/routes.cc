@@ -1,81 +1,71 @@
 #include "http/routes.h"
 
+#include <memory>
 #include <utility>
 
-#include "http/handlers.h"
+#include "http/completion_handler.h"
+#include "http/detokenize_handler.h"
+#include "http/embedding_handler.h"
+#include "http/system_handler.h"
+#include "http/tokenize_handler.h"
+#include "server/serving_types.h"
+#include "server/tokenizer_pool.h"
 
 namespace inferx::server::http {
 
 namespace cin = ::cinatra;
 
-Router BuildRoutes(Handlers& handlers) {
+Router BuildRoutes(const HandlerDeps& deps) {
   Router routes;
-  Handlers* h = &handlers;
+  const VocabInfo vocab = deps.tokenizers->vocab_info();
 
-  // ---- POST /v1/... (coroutine handlers) --------------------------
+  // Chat and text completions share the flow (and thus the deps).
+  CompletionDeps completion;
+  completion.state = deps.state;
+  completion.tokenizers = deps.tokenizers;
+  completion.engine = deps.engine;
+  completion.served_model_name = deps.served_model_name;
+  completion.default_sampling = deps.default_sampling;
+  completion.vocab = vocab;
+  completion.default_completion_max_tokens =
+      deps.default_completion_max_tokens;
 
-  routes.Add(
-      cin::http_method::POST, "/v1/chat/completions", /*require_auth=*/true,
-      [h](coro_http_request& req,
-          coro_http_response& resp) -> async_simple::coro::Lazy<void> {
-        co_await h->Chat(req, resp);
-      });
+  // ---- POST /v1/... --------------------------------------------------
 
-  routes.Add(
-      cin::http_method::POST, "/v1/completions", /*require_auth=*/true,
-      [h](coro_http_request& req,
-          coro_http_response& resp) -> async_simple::coro::Lazy<void> {
-        co_await h->Text(req, resp);
-      });
+  routes.Add(cin::http_method::POST, "/v1/chat/completions",
+             /*require_auth=*/true,
+             std::make_unique<ChatCompletionsHttpHandler>(completion));
 
-  routes.Add(
-      cin::http_method::POST, "/v1/tokenize", /*require_auth=*/true,
-      [h](coro_http_request& req,
-          coro_http_response& resp) -> async_simple::coro::Lazy<void> {
-        co_await h->Tokenize(req, resp);
-      });
+  routes.Add(cin::http_method::POST, "/v1/completions",
+             /*require_auth=*/true,
+             std::make_unique<TextCompletionsHttpHandler>(
+                 std::move(completion)));
 
-  routes.Add(
-      cin::http_method::POST, "/v1/detokenize", /*require_auth=*/true,
-      [h](coro_http_request& req,
-          coro_http_response& resp) -> async_simple::coro::Lazy<void> {
-        co_await h->Detokenize(req, resp);
-      });
+  routes.Add(cin::http_method::POST, "/v1/tokenize", /*require_auth=*/true,
+             std::make_unique<TokenizeHttpHandler>(deps.tokenizers,
+                                                   deps.state));
 
-  routes.Add(
-      cin::http_method::POST, "/v1/embeddings", /*require_auth=*/true,
-      [h](coro_http_request& req,
-          coro_http_response& resp) -> async_simple::coro::Lazy<void> {
-        co_await h->Embedding(req, resp);
-      });
+  routes.Add(cin::http_method::POST, "/v1/detokenize",
+             /*require_auth=*/true,
+             std::make_unique<DetokenizeHttpHandler>(deps.tokenizers));
 
-  // ---- GET (synchronous handlers wrapped into the uniform
-  //      coroutine signature) -----------------------------------------
+  routes.Add(cin::http_method::POST, "/v1/embeddings",
+             /*require_auth=*/true,
+             std::make_unique<EmbeddingHttpHandler>(
+                 deps.tokenizers, deps.engine, deps.state,
+                 deps.served_model_name));
 
-  routes.Add(
-      cin::http_method::GET, "/v1/models", /*require_auth=*/true,
-      [h](coro_http_request& req,
-          coro_http_response& resp) -> async_simple::coro::Lazy<void> {
-        h->Models(req, resp);
-        co_return;
-      });
+  // ---- GET -----------------------------------------------------------
+
+  routes.Add(cin::http_method::GET, "/v1/models", /*require_auth=*/true,
+             std::make_unique<ModelsHttpHandler>(deps.served_model_name));
 
   // /health stays open for probes.
-  routes.Add(
-      cin::http_method::GET, "/health", /*require_auth=*/false,
-      [h](coro_http_request& req,
-          coro_http_response& resp) -> async_simple::coro::Lazy<void> {
-        h->Health(req, resp);
-        co_return;
-      });
+  routes.Add(cin::http_method::GET, "/health", /*require_auth=*/false,
+             std::make_unique<HealthHttpHandler>(deps.state));
 
-  routes.Add(
-      cin::http_method::GET, "/metrics", /*require_auth=*/true,
-      [h](coro_http_request& req,
-          coro_http_response& resp) -> async_simple::coro::Lazy<void> {
-        h->Metrics(req, resp);
-        co_return;
-      });
+  routes.Add(cin::http_method::GET, "/metrics", /*require_auth=*/true,
+             std::make_unique<MetricsHttpHandler>(deps.state));
 
   return routes;
 }

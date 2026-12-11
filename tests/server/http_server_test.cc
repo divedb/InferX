@@ -8,7 +8,6 @@
 
 #include "fake_tokenizer.h"
 #include "inferx/sampling/sampling_params.h"
-#include "server/http/handlers.h"
 #include "server/http/http_server.h"
 #include "server/http/routes.h"
 #include "server/server_state.h"
@@ -53,11 +52,15 @@ class HttpServerTest : public ::testing::Test {
     pool_ = std::move(*pool);
     ServerConfig config = TestConfig(kPort);
     state_ = std::make_unique<ServerState>(config.max_inflight_requests);
-    handlers_ = std::make_unique<http::Handlers>(
-        config, pool_.get(), /*engine=*/nullptr, "test-model",
-        sampling::SamplingParams{}, *state_);
+    http::HandlerDeps deps;
+    deps.tokenizers = pool_.get();
+    deps.engine = nullptr;
+    deps.state = state_.get();
+    deps.served_model_name = "test-model";
+    deps.default_completion_max_tokens =
+        config.default_completion_max_tokens;
     server_ = std::make_unique<http::HttpServer>(
-        config, http::BuildRoutes(*handlers_), *state_);
+        config, http::BuildRoutes(deps), *state_);
     serve_thread_ = std::thread([this] { run_status_ = server_->Run(); });
     ASSERT_NO_FATAL_FAILURE(WaitReady());
   }
@@ -67,7 +70,6 @@ class HttpServerTest : public ::testing::Test {
     if (serve_thread_.joinable()) serve_thread_.join();
     EXPECT_TRUE(run_status_.ok()) << run_status_;
     server_.reset();
-    handlers_.reset();
     state_.reset();
     pool_.reset();
   }
@@ -111,7 +113,6 @@ class HttpServerTest : public ::testing::Test {
 
   std::unique_ptr<TokenizerPool> pool_;
   std::unique_ptr<ServerState> state_;
-  std::unique_ptr<http::Handlers> handlers_;
   std::unique_ptr<http::HttpServer> server_;
   std::thread serve_thread_;
   Status run_status_ = OkStatus();
@@ -176,9 +177,14 @@ TEST_F(HttpServerTest, BearerAuthRejectsAndAccepts) {
   ServerConfig config = TestConfig(kPort + 1);
   config.api.api_keys = {"secret-key"};
   ServerState state{config.max_inflight_requests};
-  http::Handlers handlers(config, pool->get(), /*engine=*/nullptr,
-                          "test-model", sampling::SamplingParams{}, state);
-  http::HttpServer authed(config, http::BuildRoutes(handlers), state);
+  http::HandlerDeps deps;
+  deps.tokenizers = pool->get();
+  deps.engine = nullptr;
+  deps.state = &state;
+  deps.served_model_name = "test-model";
+  deps.default_completion_max_tokens =
+      config.default_completion_max_tokens;
+  http::HttpServer authed(config, http::BuildRoutes(deps), state);
   std::thread serve([&] { authed.Run(); });
 
   const auto deadline = std::chrono::steady_clock::now() + 5s;
