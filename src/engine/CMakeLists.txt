@@ -15,6 +15,8 @@ inferx_add_library(
     worker.cc
     input_batch.cc
     engine_core.cc
+    engine_loop.cc
+    output_processor.cc
   PRIVATE_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/src
   DEPS
     inferx::core

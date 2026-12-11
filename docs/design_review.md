@@ -392,7 +392,7 @@ DoD（"既有 ctest 全绿"）无从判定。
 
 ---
 
-### 5.2 Step 1 — EngineCore 真身（打通 HTTP→GPU）
+### 5.2 Step 1 — EngineCore 真身（打通 HTTP→GPU，已完成 2026-12-11）
 
 **解决**：P0-1（唯一 P0 级工作），顺带修 P2-11。
 
@@ -465,6 +465,44 @@ outputs_.FailAll(fatal_status);   // 异常退出兜底
 - 新增 `tests/unit/engine/command_queue_test.cc`（阻塞唤醒 / 满拒 / Stop）、
   `tests/unit/engine/output_processor_test.cc`（注册/遗忘、事件形状）；
 - `tests/server/server_stack_test.cc`：塞真 EngineCore，completion 路由 200。
+
+**实施结果（2026-12-11，已完成）**：
+
+| 项 | 结果 |
+| --- | --- |
+| 新增 | `command_queue.h`、`engine_loop.h/.cc`、`output_processor.h/.cc` + 3 个测试文件 |
+| 修改 | `engine_core.h/.cc`（Impl + 真线程，stub 路径保留为 CreateForTest）、`server_stack.cc`（接线）、`request_queue.h/.cc`、`scheduler.cc`、`embedding_service.cc`、CMake×2 |
+| 构建 | ✅ 零错误 |
+| 测试 | **48 / 52 通过**（基线 45/49 + 3 个新测试全绿；失败集合与基线完全一致：4 个已立案问题零新增） |
+
+与计划的偏差（记录在案）：
+
+- **计划外修复了一个预存 P0 级 bug**：`Scheduler::AbortRequests` 的
+  waiting 路径只 `Erase` 就 `continue`——请求凭空消失、terminal 永不
+  送达（消费者挂死）。`RequestQueue::Erase` 改为返回被移除的
+  Request，AbortRequests 将其正常 finish（kAborted）入 finished 队列。
+  由 `EngineLoopTest.CancelBeforeExecutionFinishesAborted` 抓出，
+  `SchedulerTest.AbortWaitingRequestFinishesIt` 固化回归；
+- **空步执行规则升级**：不只 `!scheduled.empty()`，而是
+  `!plan->IsEmpty()` 就执行——只带 finished/preempted 通知的步也必须
+  到达 runner（`RunStep` 的 diff 处理先于 empty 检查），否则
+  InputBatch 行永久滞留（worker_main 同型缺陷）；
+- **GPU 模型级集成测试顺延**（本机无 `models/Qwen3-0.6B` 权重）：
+  循环逻辑由 CPU 侧覆盖——`StepExecutor` 缝 + 真实 Scheduler + 真实
+  CPU attention runtime（reference backend，scheduler_test 同款夹具）；
+  `EngineCore::Create` 的模型装配路径与 worker_main 逐字一致，由
+  model_test（有权重时）覆盖；
+- **stub 保留**：`CreateForTest` 语义不变（同步 kError terminal），
+  server_stack 测试零改动；`engine_core_test` 的
+  `CreateReportsPendingIntegration` 更名为 `CreateRejectsMissingModel`
+  （Create 已实现，空配置在模型解析处 INVALID_ARGUMENT）；
+- **embedding 诚实化**：真实引擎下 `/v1/embeddings` 提交
+  `max_tokens=1` 限定浪费，terminal 无向量时失败为
+  UnimplementedError（200+空向量的静默错误输出是接线引入的回归，
+  必须杜绝）；
+- 停止语义收口：drain 到 Stop 同时 `queue_.RequestStop()`（幂等），
+  后续 Push 一律 FailedPrecondition——Submit 与停机的竞态在队列锁下
+  严密闭合；Run() 退出路径对排队中 Submit 与存活流全部 FailAll。
 
 ---
 

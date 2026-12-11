@@ -50,12 +50,17 @@ async_simple::coro::Lazy<void> RunSession(
     co_return;
   }
 
-  // 3. Submit.
+  // 3. Submit. Embedding inference (a prompt-only forward that fills
+  //    the terminal's embedding vector) is not implemented in the
+  //    engine yet: bound the wasted generation to one token and fail
+  //    the session honestly at the terminal below.
   const RequestId id = deps.engine->AllocateId();
   const std::int64_t created = NowUnixSeconds();
-  auto submitted = deps.engine->Submit(
-      GenerateRequest{.id = id, .prompt_tokens = std::move(*prompt_tokens)},
-      poster);
+  GenerateRequest generate;
+  generate.id = id;
+  generate.prompt_tokens = std::move(*prompt_tokens);
+  generate.sampling.max_tokens = 1;
+  auto submitted = deps.engine->Submit(std::move(generate), poster);
   if (!submitted.ok()) {
     FailSession(producer, SessionFailurePhase::kEngine,
                 submitted.status());
@@ -75,8 +80,10 @@ async_simple::coro::Lazy<void> RunSession(
   EmbeddingEvent event;
   event.request_id = id;
   event.created = created;
+  bool terminal_seen = false;
   while (auto engine_event = co_await engine->Next()) {
     if (engine_event->terminal) {
+      terminal_seen = true;
       event.embedding = std::move(engine_event->embedding);
       event.prompt_tokens =
           static_cast<std::uint32_t>(engine_event->num_prompt_tokens);
@@ -87,6 +94,14 @@ async_simple::coro::Lazy<void> RunSession(
       break;
     }
     // Embeddings emit no deltas; trailing batches are ignored.
+  }
+  if (terminal_seen && event.failure == SessionFailurePhase::kNone &&
+      event.embedding.empty()) {
+    // The engine ran the request as a generation and produced no
+    // vector: fail honestly instead of answering 200 with empty data.
+    event.failure = SessionFailurePhase::kEngine;
+    event.error = UnimplementedError(
+        "embedding inference is not supported by this engine yet");
   }
   producer.Push(std::move(event));
 }

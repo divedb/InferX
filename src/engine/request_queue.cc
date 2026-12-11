@@ -28,14 +28,15 @@ void RequestQueue::PushFront(Request request) {
   requests_.push_front(std::move(request));
 }
 
-bool RequestQueue::Erase(uint64_t request_id) {
+std::optional<Request> RequestQueue::Erase(uint64_t request_id) {
   for (auto it = requests_.begin(); it != requests_.end(); ++it) {
     if (it->GetRequestId() == request_id) {
+      Request removed = std::move(*it);
       requests_.erase(it);
-      return true;
+      return removed;
     }
   }
-  return false;
+  return std::nullopt;
 }
 
 }  // namespace inferx

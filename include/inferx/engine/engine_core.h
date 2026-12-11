@@ -19,32 +19,39 @@
 namespace inferx {
 
 /// \brief The in-process InferenceService over the real engine: a
-///        background engine thread running the scheduler loop plus the
-///        submit/cancel surface the HTTP layer talks to.
+///        background engine thread running the EngineLoop (command
+///        queue → scheduler → model runner → output processor) plus
+///        the submit/cancel surface the HTTP layer talks to
+///        (docs/design_review.md §5.2).
 ///
 /// This is the process boundary candidate: the
 /// InferenceService/RequestStream API is complete enough that the
 /// engine could live behind an IPC/RPC implementation without touching
 /// the HTTP layer. EngineCore is the single translation point between
 /// a client's GenerateRequest and the engine's internal (mutable,
-/// scheduler-owned) Request — no engine type escapes this class.
+/// scheduler-owned) Request — the translation itself happens on the
+/// engine thread, inside EngineLoop::SubmitToScheduler; no engine type
+/// escapes this class.
 ///
-/// CURRENT STATE: API shape only. Submit fails every request through the
-/// stream's normal terminal path (kError/UnimplementedError) so the HTTP
-/// completion/embedding handlers exercise their full flow; the real
-/// engine-thread loop lands with the engine integration
-/// (docs/server_design.md §13, Step 5).
+/// Create builds the model runner (model load, KV pool, warm-up) and
+/// starts the engine thread; RequestStop/WaitStopped stop and join it
+/// (the destructor does too, so a forgotten stop cannot leak the
+/// thread). A fatal engine error fires the failure hook once from the
+/// engine thread and fails every live stream, so HTTP consumers see
+/// clean errors instead of hanging.
 class EngineCore : public InferenceService {
  public:
   /// \brief Builds the engine (model load, KV cache pool, warm-up) and
-  ///        starts its thread. Not yet implemented.
+  ///        starts its thread. Fails when the model cannot be loaded or
+  ///        declares no EOS tokens.
   static StatusOr<std::unique_ptr<EngineCore>> Create(
       const ModelConfig& model, const CacheConfig& cache,
       const SchedulerConfig& scheduler, const ExecutionConfig& execution,
       const ParallelConfig& parallel);
 
   /// \brief Test seam: an EngineCore with no engine behind it — ids are
-  ///        real, every submission terminates with kError immediately.
+  ///        real, every submission terminates with kError immediately
+  ///        through the stream's normal path.
   static std::unique_ptr<EngineCore> CreateForTest();
 
   ~EngineCore();
@@ -84,7 +91,14 @@ class EngineCore : public InferenceService {
  private:
   EngineCore() = default;
 
+  /// The real engine (null for the CreateForTest stub).
+  class Impl;
+  std::unique_ptr<Impl> impl_;
+
+  /// Id minting is shared by both paths (thread-safe; monotonic).
   std::atomic<std::uint64_t> next_id_{1};
+  /// Stub-only: the failure hook storage (the real engine's hook lives
+  /// in its EngineLoop).
   std::function<void(Status)> failure_hook_;
 };
 

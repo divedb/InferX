@@ -298,7 +298,18 @@ std::optional<Request> Scheduler::PopFinished() {
 std::vector<uint64_t> Scheduler::AbortRequests(absl::Span<const uint64_t> request_ids) {
   std::vector<uint64_t> aborted;
   for (const uint64_t id : request_ids) {
-    if (waiting_.Erase(id)) {
+    if (auto removed = waiting_.Erase(id)) {
+      // A waiting request owns no KV blocks yet (Reserve happens at
+      // admission), but it still owes its consumer a terminal: finish
+      // it through the normal path so the abort lands on the finished
+      // queue and the finish notifications, exactly like a running
+      // victim's would.
+      const Status finished = removed->Finish(FinishReason::kAborted);
+      assert(finished.ok());
+      (void)finished;
+      pending_finish_notifications_.push_back(id);
+      finished_.push_back(std::move(*removed));
+      ++stats_.num_finished;
       aborted.push_back(id);
       continue;
     }

@@ -91,14 +91,13 @@ StatusOr<std::unique_ptr<ServerStack>> ServerStack::Create(
       TokenizerPool::Create(config.model, config.server.tokenizer_workers,
                             config.server.tokenizer_queue_limit));
 
-  // 2. Engine core. The engine integration is still pending (§13,
-  //    Step 5); until EngineCore::Create lands, completion/embedding
-  //    routes answer 404 while tokenize/detokenize/models/health serve
-  //    normally.
-  //      INFERX_ASSIGN_OR_RETURN(auto engine, EngineCore::Create(
-  //          config.model, config.cache, config.scheduler,
-  //          config.execution, config.parallel));
-  std::unique_ptr<EngineCore> engine;
+  // 2. Engine core: the engine thread (model load, KV pool, warm-up)
+  //    running the command-queue loop (docs/design_review.md §5.2).
+  //    The completion/embedding routes register against it below.
+  INFERX_ASSIGN_OR_RETURN(
+      auto engine, EngineCore::Create(config.model, config.cache,
+                                       config.scheduler, config.execution,
+                                       config.parallel));
 
   return CreateForTest(config, std::move(tokenizers), std::move(engine));
 }

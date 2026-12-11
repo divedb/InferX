@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <deque>
+#include <optional>
 
 #include "inferx/core/status.h"
 #include "inferx/engine/request.h"
@@ -49,8 +50,11 @@ class RequestQueue {
   /// \brief Removes a queued request by id.
   ///
   /// \param request_id The request to remove.
-  /// \return           True when the request was queued and is now removed.
-  bool Erase(uint64_t request_id);
+  /// \return           The removed request, or nullopt when it was not
+  ///                   queued. The caller owns finishing the removed
+  ///                   request — dropping it silently would strand
+  ///                   every consumer waiting on its terminal.
+  std::optional<Request> Erase(uint64_t request_id);
 
   /// \brief True when no requests are queued.
   bool empty() const { return requests_.empty(); }

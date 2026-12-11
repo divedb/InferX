@@ -91,6 +91,21 @@ TEST_F(SchedulerTest, FailedAdmissionAndAbortDoNotLeakBlocks) {
             2u);
 }
 
+TEST_F(SchedulerTest, AbortWaitingRequestFinishesIt) {
+  // Regression: the waiting-path abort used to erase the request and
+  // drop it — no finish, no notification, the consumer's terminal
+  // never arrived (found by EngineLoopTest.CancelBeforeExecution, see
+  // docs/design_review.md §5.2).
+  MakeScheduler(SchedulerConfig{});
+  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3})).ok());
+  EXPECT_EQ(scheduler_->AbortRequests({1}), std::vector<uint64_t>({1}));
+  auto finished = scheduler_->PopFinished();
+  ASSERT_TRUE(finished.has_value());
+  EXPECT_TRUE(finished->IsFinished());
+  EXPECT_EQ(finished->GetFinishReason(), FinishReason::kAborted);
+  EXPECT_FALSE(scheduler_->HasRequests());
+}
+
 TEST_F(SchedulerTest, DestructionReleasesActiveAllocations) {
   MakeScheduler(SchedulerConfig{});
   ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3})).ok());
