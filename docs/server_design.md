@@ -2,54 +2,59 @@
 
 ## 1. Architecture Overview
 
-The HTTP frontend talks directly to the two components it needs: the
-`TokenizerPool` (text in → token IDs out) and the `EngineCore` (token IDs
-in → token IDs / embeddings out). There is no pipeline or session layer
-between them — **each request's handler coroutine IS its session**: the
-per-request state (sampling params, decode buffers, output counters)
-lives in the coroutine frame, which suspends at each async boundary and
-resumes on the handler's IO loop.
+Three layers, each with one job: the **HTTP handlers** adapt the OpenAI
+protocol; the **serving core** (`CompletionService` /
+`EmbeddingService`) runs a request's session — admission, prompt
+preparation, engine submission, and the token→text pump; the **engine**
+(`InferenceService`/`EngineCore`) executes generation. **The session is
+a serving-core coroutine**: per-request state (the admission slot, the
+engine stream, token counters) lives in its frame, which suspends at
+each async boundary and resumes on the caller's event loop. The handler
+coroutine only parses, starts a session, and renders events.
 
 ```
-        HTTP                    TokenizerPool workers      Engine thread
-        ────                    ─────────────────────      ────────────
-    coro_http handler
-    coroutine (async_simple
-    Lazy<void>)
-    parse JSON → domain request
-    admit (atomic inflight)
-    tokens = co_await
-        pool->EncodeAsync(job, poster) ───► chat template render,
-                                           encode (per-worker
-                                           HFTokenizer instance)
-        ◄── poster.post(resume) ──────────  queue full → sync 503
-    context-length check
-    stream = engine->Submit(Request, poster)
-    while (event = co_await stream.Next()) ─────────────────►  sampled
-        decode batch → SSE frame / buffer  ◄── event queue ── token batch
-    final frame / JSON response
+   HTTP handler              serving core (session coroutine)      engine
+   ────────────              ────────────────────────────────      ──────
+   parse JSON, build
+   CompletionRequest
+   stream = service->
+     StartSession(request,
+                  poster) ──►  admit (ServerState slot)
+                             tokens = co_await
+                                 EncodeAsync(job, poster) ──► tokenizer
+                                 ◄── poster.post(resume)      pool workers
+                             context-length check
+                             engine_stream = engine->Submit(...)
+                             push kStarted (handler commits SSE headers)
+                             while (engine event) ──────────►  scheduler,
+                                 detokenize batch                  decode
+                                 push kTextDelta  ◄── event ──── batches
+                             push kTerminal (reason, usage)
+   while (event = co_await
+       stream.Next())
+       frame SSE / accumulate
+   final frame / JSON
 ```
 
 **Core principles**
 
-- The HTTP layer drives; the engine sees only token IDs. All
-  orchestration (admission, encoding, submission, streaming write-back)
-  is linear code inside one coroutine per request.
-- The caller is a coroutine; the callee is a thread pool. Async
-  boundaries are `co_await` on small awaiters (`EncodeAwaitable`,
-  `RequestStream::Next`) that resume the caller on its own event loop
-  via `TaskPoster`. Workers stay plain callback-driven threads — encode
+- Handlers are protocol adapters: OpenAI JSON ↔ protocol-neutral
+  events. Sessions (admission, encoding, submission, the token pump)
+  are serving-core coroutines; the engine sees only token IDs.
+- Async boundaries are `co_await` on small awaiters (`EncodeAwaitable`,
+  `EventStream::Next`) that resume the caller on its own event loop via
+  `TaskPoster`. Workers stay plain callback-driven threads — encode
   jobs never suspend, so a worker-side coroutine runtime would add
   machinery without adding value.
 - Everything below `src/server/http/` is framework-free: the only
   event-loop abstraction crossing layer boundaries is `TaskPoster`
   (`inferx/core/task_poster.h`). §12.6 states the full boundary rules.
 
-**Current state**: the coro_http frontend, the tokenizer pool, and the
-`EngineCore`/`RequestStream` protocol are implemented; `EngineCore` is
-an API-shaped stub whose `Submit` fails every request through the normal
-terminal path (§4). A staged refactor towards the target architecture
-in §12 is in progress; the step plan is §13.
+**Current state**: the coro_http frontend, the tokenizer pool, the
+serving core, and the `EngineCore`/`RequestStream` protocol are
+implemented; `EngineCore` is an API-shaped stub whose `Submit` fails
+every request through the normal terminal path (§4). The staged
+refactor's remaining step is the engine integration (§13, Step 5).
 
 ---
 
@@ -151,10 +156,11 @@ class TokenizerPool {
 
 The engine owns its client API (public headers in
 `include/inferx/engine/`, the adapter in `src/engine/`): the serving
-stack sees only these. `request_stream.h` holds the delivery protocol
-(`StreamEvent`, the consumer-side `RequestStream`, the producer-side
-`RequestStreamProducer`); `inference_service.h` holds the interface
-plus the immutable `GenerateRequest` submission spec:
+stack sees only these. `request_stream.h` defines `StreamEvent` and
+aliases the generic delivery machinery — `EventStream`/
+`EventStreamProducer` in `inferx/core/event_stream.h` — into
+`RequestStream`; `inference_service.h` holds the interface plus the
+immutable `GenerateRequest` submission spec:
 
 ```cpp
 struct GenerateRequest {              // immutable submission spec
@@ -248,52 +254,42 @@ server.Shutdown();  // external drain trigger
 
 One `HttpHandler` subclass per endpoint over the base interface
 (`http_handler.h`); the Router owns the instances and routes.cc
-registers them (§5.4). Chat and text completions share one flow —
-`RunCompletionFlow<Rpc>` in `completion_handler.h`, a class template
-per Rpc type:
+registers them (§5.4). The completion handlers are **pure protocol
+adapters** over the serving core (§5.5): parse the RPC, assemble the
+domain request, start a session, render events.
 
 ```
-(registered only when an inference service exists — no engine, no route)
 parse (400 on bad JSON)
-ServerState::Guard (drain-aware admission against max_inflight_requests)
 BuildSamplingParams(rpc, defaults, VocabInfo)   → 400
-co_await pool->EncodeAsync(job, poster)         → 503/400
-prompt + max_tokens vs model_max_len            → 400
-id = engine->AllocateId()
-stream = engine->Submit(GenerateRequest{id, tokens, params}, poster)
-if streaming:
-    SSE headers (only after encode+submit succeed), begin_chunked
-    while (event = co_await stream->Next())
-        terminal? → record reason/error, break
-        decode batch → co_await write_chunked
-        write failure → stream->Cancel(), break   (dead client)
-    finish frame (+ optional usage), [DONE], end_chunked
-else:
-    accumulate token ids, decode once, JSON response
+CompletionRequest → service->StartSession(request, poster)
+stream = ... (the session coroutine does the rest; see §5.5)
+first event terminal? → RespondSessionFailure (clean HTTP status)
+kStarted? → (streaming: SSE headers + begin_chunked; meta)
+kTextDelta? → write_chunked(SseFrame(delta)) / accumulate
+kTerminal → finish frames + [DONE] (streaming) / JSON (buffered)
 ```
 
-- `ChatCompletionsHttpHandler` / `TextCompletionsHttpHandler` —
-  `CompletionHttpHandler<openai::ChatCompletionRpc|TextCompletionRpc>`;
-  each holds a `CompletionDeps` (state, tokenizers, engine, served
-  name, sampling defaults, VocabInfo, default max_tokens).
-- `TokenizeHttpHandler` — the encode path without the engine (ungated
+- `ChatCompletionsHttpHandler` / `TextCompletionsHttpHandler` — one
+  class template (`CompletionHttpHandler<Rpc>`) plus a
+  `CompletionSettings` value (served name, sampling defaults, vocab).
+- `EmbeddingHttpHandler` — the same shape over `EmbeddingService`: one
+  terminal event carrying the vector.
+- `TokenizeHttpHandler` — the encode path without a session (ungated
   inflight slot: tracked for draining, not admission-limited).
 - `DetokenizeHttpHandler` — synchronous, per-thread decode instance.
-- `EmbeddingHttpHandler` — encode, submit, one terminal carrying the
-  vector; registered with the completion routes only (pooling-head
-  detection refines the gate once the engine lands).
 - `ModelsHttpHandler` / `HealthHttpHandler` / `MetricsHttpHandler`
   (`system_handler.{h,cc}`) — coroutine bodies over synchronous logic.
   `/metrics` sits behind auth like the rest of `/v1`; `/health` stays
   open for probes and answers 503 while draining.
 - Shared response helpers (`respond.{h,cc}`: JSON/error bodies,
-  status-code mapping) and the `TaskPoster` factory (`task_poster.h`)
-  are framework-level utilities all handlers use.
+  status-code mapping, `RespondSessionFailure`) and the `TaskPoster`
+  factory (`task_poster.h`) are protocol-layer utilities.
 - Streaming writes go straight through the connection's chunked writer
   (`conn->write_chunked`), every write awaited — a slow client suspends
-  the handler, a dead one fails the write. There is no SseWriter class
-  (the pre-rewrite design had one; awaited direct writes replaced it).
-- Cancellation today covers only the dead-streaming-connection case.
+  the handler, a dead one fails the write and cancels the session
+  (dropping the stream also cancels: `EventStream`'s destructor
+  triggers the abort hook).
+- Cancellation today covers dead connections and stream drops.
   Disconnect hooks, queue-wait/request/stream-write timeouts, and
   drain-deadline cancellation are pending (§14).
 
@@ -315,30 +311,60 @@ constructs each handler with its narrow dependencies (routes.cc is the
 one place that knows the endpoint set) and returns the assembled
 table. The composition root never sees individual handler classes.
 
+### 5.5 Serving core: CompletionService / EmbeddingService
+
+`completion_service.{h,cc}` and `embedding_service.{h,cc}` are the
+framework-free serving core between the handlers and the engine —
+vLLM's output-processor layer. `StartSession(request, poster)` spawns
+one session coroutine and returns the consumer-side stream:
+
+```
+admit (ServerState::Guard — the slot lives in this frame for the
+       whole generation; rejection → first event kAdmission)
+co_await EncodeAsync         (failure → kEncode)
+context-length check         (failure → kContextLength)
+id = engine->AllocateId(); Submit(GenerateRequest)
+                             (failure → kEngine)
+push kStarted (request_id, created — handlers commit SSE headers)
+while (engine event = co_await RequestStream::Next())
+    terminal? → push kTerminal (reason, error, usage)
+    else      → push kTextDelta (per-batch decode today;
+                StreamDetokenizer lands here — §14)
+```
+
+Both coroutines (session, handler) run on the caller's event loop via
+the poster — no extra threads. `CompletionEvent` /
+`EmbeddingEvent`/`SessionFailurePhase` are protocol-neutral: the
+service reports what failed and when; the handler owns the
+status-code/error-body mapping (`RespondSessionFailure`). Consumer
+cancellation bridges to the engine (the abort hook is upgraded once
+the engine stream exists; a drop during the prologue is caught up
+after submit). `completion_service_test` drives sessions over fake
+tokenizers and engines with no HTTP and no GPU.
+
 ---
 
 ## 6. Request Lifecycle (streaming chat, happy path)
 
 ```
-  IO thread (handler coroutine)     Pool worker          Engine thread
-  ─────────────────────────────     ───────────          ─────────────
-  1. request arrives, authed,
-     parsed, admitted
-  2. co_await EncodeAsync ────────► 3. render chat template,
-                                     encode, callback(result)
-  4. poster.post resumes
-     the coroutine
-  5. context-length check
-  6. engine->Submit(id, tokens,
-     poster) ─────────────────────────────────────────► 7. schedule,
-                                                         prefill, decode
-                                                           batch ──┐
-  8. co_await stream->Next() ◄── event queue + resume ────────────┘
-  9. decode batch → write_chunked
-     (SSE frame); dead conn → Cancel
-10. terminal event → finish frames
-     ([DONE], end_chunked),
-     InflightGuard releases the slot
+  IO thread (session + handler coroutines)   Pool worker    Engine thread
+  ─────────────────────────────────────────   ───────────   ─────────────
+  1. request arrives, authed, parsed
+  2. handler → service->StartSession
+  3. session: admit (slot in frame)
+  4. session: co_await EncodeAsync ─────────► 5. render chat template,
+                                                encode, callback(result)
+  6. poster.post resumes the session
+  7. session: context check, Submit ─────────────────────────► 8. schedule,
+                                                                 prefill,
+                                                                 decode ──┐
+  9. session: push kStarted (handler: SSE headers)                        │
+10. session: co_await engine Next ◄── event queue + resume ───────────────┘
+11. session: push kTextDelta (detokenized)
+     handler: write_chunked (SSE frame); dead conn → session cancel
+12. session: push kTerminal (usage) → handler: finish frames
+     ([DONE], end_chunked); the session frame unwinds and the
+     admission slot releases
 ```
 
 Cancellation paths: today only the dead-streaming-connection case
@@ -354,7 +380,7 @@ stream completion.
 
 | Thread(s)              | Count | Runs                                            |
 |------------------------|-------|--------------------------------------------------|
-| coro_http IO threads   | N     | handler coroutines, SSE writes, decode           |
+| coro_http IO threads   | N     | handler + session coroutines, SSE writes, decode |
 | TokenizerPool workers  | M     | chat template + prompt encode                    |
 | Engine thread          | 1     | scheduler loop, GPU execution (pending)          |
 
@@ -379,14 +405,16 @@ stream completion.
 
 Where coroutines are used — and where they are not:
 
-- **Handler coroutines (`async_simple::coro::Lazy<void>`)** carry the
-  whole request lifecycle linearly. Suspension points: encode
-  (`EncodeAwaitable`) and engine output (`Next()`). Everything else is
+- **Session coroutines** (in the serving core) carry a request's
+  lifecycle linearly; **handler coroutines** (in http/) carry only the
+  protocol rendering. Suspension points: encode (`EncodeAwaitable`)
+  and stream output (`EventStream::Next`). Everything else is
   straight-line code on the IO loop.
-- **Streaming is pull-driven, not per-token coroutines**: the loop body
-  runs once per engine batch. There is no responder callback interface
-  and no per-token suspension — the frame holds the state, `Next()`
-  paces the flow.
+- **Streaming is pull-driven, not per-token coroutines**: loop bodies
+  run once per event batch. There is no responder callback interface
+  and no per-token suspension — frames hold the state, `Next()` paces
+  the flow (the handler paces network writes, the session paces
+  generation).
 - **Workers are not coroutines.** An encode job never suspends; a
   "tokenizer coroutine" would be indistinguishable from a pool thread
   calling a callback. The coroutine value sits entirely on the waiting
@@ -475,8 +503,8 @@ src/server/
     http_handler.h               // endpoint base interface.
     router.h                     // route table + handler ownership.
     routes.h / .cc               // BuildRoutes: HandlerDeps → the table.
-    completion_handler.h         // CompletionHttpHandler<Rpc> (chat/text)
-                                  //   + the shared completion flow.
+    completion_handler.h         // CompletionHttpHandler<Rpc> (chat/text):
+                                  //   protocol adapters over the service.
     tokenize_handler.h / .cc     // /v1/tokenize.
     detokenize_handler.h / .cc   // /v1/detokenize.
     embedding_handler.h / .cc    // /v1/embeddings.
@@ -534,8 +562,9 @@ dependency-direction rules) is final.
 | `ServerStack` | component creation (StatusOr factories), wiring, engine-failure → frontend-drain hook, reverse-order teardown | endpoint logic |
 | `HttpServer` | transport: listen, IO threads, limits, keepalive, signals, `Run`/`Shutdown`, route registration, drain orchestration via `ServerState` | route content, business logic |
 | `Router` | route table + handler registry (owns `unique_ptr<HttpHandler>`); per-route auth flag | handler construction arguments |
-| `XxxHttpHandler` | one endpoint; coroutine-as-session; SSE write-back | admission counters, drain phase |
+| `XxxHttpHandler` | one endpoint: protocol adapter (parse, start session, render events); SSE write-back | sessions, admission, engine types |
 | `ServerState` | inflight count, drain phase, `Admit()`/`BeginDrain()`, RAII `Guard` | — |
+| `CompletionService`/`EmbeddingService` | serving core: sessions (admission, encode, submit, token pump, detokenization, usage); the output-processor layer | HTTP/protocol types |
 | `InferenceService` | the engine's client API (`include/inferx/engine`): `Submit`/`Cancel`/id minting; stats join with the engine integration | HTTP types |
 | `EngineCore` (implements `InferenceService`) | engine thread + Scheduler/ModelRunner loop; `RequestId → RequestStream` routing; Abort forwarding; backpressure; failure hook | HTTP/protocol formatting |
 | `TokenizerPool` | unchanged (§3) | — |
@@ -599,6 +628,19 @@ class HttpServer {
   void Shutdown();                     // engine failure hook lands here
 };
 
+// src/server/completion_service.h (landed, Step 6) — the serving core
+struct CompletionRequest { prompt / messages_json / chat_options / sampling; };
+struct CompletionEvent {   // kStarted | kTextDelta | kTerminal
+  Kind kind; std::string text_delta;
+  RequestId request_id; std::int64_t created;   // metadata
+  FinishReason reason; SessionFailurePhase failure;
+  std::uint32_t prompt_tokens, completion_tokens; Status error;
+};
+class CompletionService {
+  CompletionStream StartSession(CompletionRequest, TaskPoster);
+};
+// EmbeddingService: the same shape for one-shot embedding sessions.
+
 // src/server/server_stack.h (landed, Step 4; also CreateForTest over
 // injected components for the assembly tests)
 class ServerStack {
@@ -637,8 +679,9 @@ ModelRunner stay oblivious to the serving stack.
 
 | Stage | Owner |
 |---|---|
-| Create | handler coroutine (after encode) builds `GenerateRequest` |
-| Submit | `InferenceService::Submit` — admission checks (shutting down → `FailedPrecondition`; queue full → `ResourceExhausted` → HTTP 503), registers the stream |
+| Create | handler assembles `CompletionRequest`/`EmbeddingRequest` (protocol → domain) |
+| Session | `CompletionService::StartSession` — admission, encode, context check, id, submit, and the token pump as one coroutine |
+| Submit | `InferenceService::Submit` — engine-side admission (shutting down → `FailedPrecondition`; queue full → `ResourceExhausted`), registers the stream |
 | Execute | engine thread (Scheduler + ModelRunner); invisible to the server |
 | Cancel | handler (write failure / disconnect / timeout) → `RequestStream::Cancel` → `EngineCore::Abort` → `Scheduler::AbortRequests` |
 | Complete | Scheduler decides → engine thread `PopFinished` → terminal event → handler writes final frames |
@@ -727,6 +770,23 @@ is unchanged unless stated, and this document is updated with it.
   types). The engine library gained `absl::synchronization`; the
   not-linked assertion still holds. Zero behavior change.
 
+- [x] **Step 6 — the serving core** — the missing output-processor
+  layer landed: `CompletionService`/`EmbeddingService` run each
+  request's session (admission, encode, context check, id, submit, and
+  the token→text pump) as a coroutine, publishing protocol-neutral
+  events (`kStarted`/`kTextDelta`/`kTerminal` with usage and a
+  `SessionFailurePhase`) through `EventStream<T>`, extracted to
+  `inferx/core` (RequestStream became `EventStream<StreamEvent>`;
+  dropping a live stream now auto-cancels the producer — fixing the
+  begin_chunked/early-drop cancel gap from the review). Handlers are
+  pure protocol adapters; `completion_service_test` covers sessions
+  over fake tokenizers/engines without HTTP or GPU. Behavior changes,
+  all narrow: an invalid-sampling request during draining now answers
+  400 (sampling validates before admission) instead of 503; a dropped
+  stream cancels generation (previously it ran on). The §1 principle
+  is rewritten: the session is a serving-core coroutine, the handler
+  is a protocol adapter.
+
 - [ ] **Step 5** — engine integration (a separate track from the
   refactor proper): `EngineCore::Create`'s real engine thread, event
   delivery into `RequestStream`, `Abort` → `Scheduler::AbortRequests`,
@@ -746,8 +806,10 @@ is unchanged unless stated, and this document is updated with it.
   (§12.4, §13 Step 5).
 - `StreamDetokenizer`: incremental tokens→text (emit only text stable
   against future tokens; hold back a small suffix window; never split
-  UTF-8). Until it lands, handlers decode per batch and a multi-byte
-  character can straddle two SSE frames.
+  UTF-8). Home identified: the completion-service pump (per-batch
+  decode today; a multi-byte character can straddle two SSE frames).
+  Stop-string checking (also pending, and text-dependent) lands in the
+  same place.
 - Embedding mode plumbing through the engine (pooling head detection
   narrows the route registration gate from "a service exists" to "the
   model supports it").

@@ -13,6 +13,8 @@ inferx_add_library(
     serve.cc
     server_state.cc
     server_stack.cc
+    completion_service.cc
+    embedding_service.cc
     tokenizer_pool.cc
     http/openai_format.cc
     http/http_server.cc

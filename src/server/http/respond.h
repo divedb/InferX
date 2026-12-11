@@ -1,12 +1,11 @@
 #ifndef INFERX_SERVER_HTTP_RESPOND_H_
 #define INFERX_SERVER_HTTP_RESPOND_H_
 
-#include <chrono>
-#include <cstdint>
 #include <string>
 #include <utility>
 
 #include "inferx/core/status.h"
+#include "server/serving_types.h"
 #include "ylt/coro_http/coro_http_server.hpp"
 
 namespace inferx::server::http {
@@ -38,13 +37,13 @@ cinatra::status_type HttpCodeFor(const Status& status);
 ///        is a bad request (docs/server_design.md error table).
 cinatra::status_type EncodeErrorStatus(const Status& status);
 
-/// \brief Wall-clock seconds since the epoch (response `created`
-///        fields).
-inline std::int64_t NowUnixSeconds() {
-  return std::chrono::duration_cast<std::chrono::seconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
+/// \brief Session failure → clean HTTP response (docs/server_design.md
+///        error table): admission → 503 + Retry-After; encode →
+///        queue-full 503 / else 400; context length → 400; engine →
+///        mapped status. Used when the failure surfaces before
+///        streaming headers commit.
+void RespondSessionFailure(coro_http_response& response,
+                           SessionFailurePhase failure, const Status& error);
 
 }  // namespace inferx::server::http
 

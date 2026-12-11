@@ -49,4 +49,26 @@ cinatra::status_type EncodeErrorStatus(const Status& status) {
              : cin::status_type::bad_request;
 }
 
+void RespondSessionFailure(coro_http_response& response,
+                           SessionFailurePhase failure, const Status& error) {
+  switch (failure) {
+    case SessionFailurePhase::kAdmission:
+      SetOverloaded(response);
+      return;
+    case SessionFailurePhase::kEncode:
+      SetError(response, EncodeErrorStatus(error), error);
+      return;
+    case SessionFailurePhase::kContextLength:
+      SetError(response, cin::status_type::bad_request, error);
+      return;
+    case SessionFailurePhase::kEngine:
+      SetError(response, HttpCodeFor(error), error);
+      return;
+    case SessionFailurePhase::kNone:
+      SetError(response, cin::status_type::internal_server_error,
+               InternalError("session ended without a terminal event"));
+      return;
+  }
+}
+
 }  // namespace inferx::server::http
