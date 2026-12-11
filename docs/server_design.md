@@ -309,8 +309,8 @@ header-size cap answers 431; wrong/missing bearer keys answer 401 with
 
 `Router` owns the endpoint handlers (`unique_ptr<HttpHandler>`) and
 exposes the route entries — method, path, require_auth, and a uniform
-invoke function wrapping `Handle` — which HttpServer mounts
-(§5.1). Registration is explicit: `BuildRoutes(const HandlerDeps&)`
+invoke function wrapping `Handle` — which HttpServer registers on
+its coro_http server (§5.1). Registration is explicit: `BuildRoutes(const HandlerDeps&)`
 constructs each handler with its narrow dependencies (routes.cc is the
 one place that knows the endpoint set) and returns the assembled
 table. The composition root never sees individual handler classes.
@@ -469,7 +469,8 @@ src/server/
   inference_service.h            // boundary interface + GenerateRequest.
   engine_core.h / .cc            // InferenceService over the real engine.
   http/
-    http_server.h / .cc          // pimpl frontend: transport + mounting
+    http_server.h / .cc          // pimpl frontend: transport + route
+                                  //   registration (+ BearerAuthAspect)
                                   //   (+ BearerAuthAspect, mount-time).
     http_handler.h               // endpoint base interface.
     router.h                     // route table + handler ownership.
@@ -531,7 +532,7 @@ dependency-direction rules) is final.
 | Component | Owns | Never sees |
 |---|---|---|
 | `ServerStack` | component creation (StatusOr factories), wiring, engine-failure → frontend-drain hook, reverse-order teardown | endpoint logic |
-| `HttpServer` | transport: listen, IO threads, limits, keepalive, signals, `Run`/`Shutdown`, Router mounting, drain orchestration via `ServerState` | route content, business logic |
+| `HttpServer` | transport: listen, IO threads, limits, keepalive, signals, `Run`/`Shutdown`, route registration, drain orchestration via `ServerState` | route content, business logic |
 | `Router` | route table + handler registry (owns `unique_ptr<HttpHandler>`); per-route auth flag | handler construction arguments |
 | `XxxHttpHandler` | one endpoint; coroutine-as-session; SSE write-back | admission counters, drain phase |
 | `ServerState` | inflight count, drain phase, `Admit()`/`BeginDrain()`, RAII `Guard` | — |

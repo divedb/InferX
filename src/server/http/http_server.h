@@ -30,7 +30,7 @@ namespace inferx::server::http {
 ///   server.Shutdown();  // external drain trigger
 /// \endcode
 ///
-/// The constructor wires transport configuration and mounts the
+/// The constructor wires transport configuration and registers the
 /// Router's route table (bearer auth on entries that ask for it).
 /// Run() installs the SIGTERM/SIGINT handlers (both trigger a graceful
 /// drain) and blocks in the coro_http server's accept loop.
@@ -42,7 +42,7 @@ namespace inferx::server::http {
 class HttpServer {
  public:
   /// \brief Wires the frontend: transport configuration plus route
-  ///        mounting.
+  ///        registration.
   ///
   /// \param config Transport, auth, limits, and timeouts; validated by
   ///               the CLI/config layer (and ServerStack::Create)

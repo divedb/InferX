@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <optional>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -103,26 +104,20 @@ class HttpServer::Impl {
     // cannot return a Status.
     assert(config_.Validate().ok());
     ConfigureTransport();
-    MountRoutes();
+    RegisterRoutes();
   }
 
   ~Impl() {
+    StopSignals();
     if (shutdown_thread_.joinable()) shutdown_thread_.join();
   }
 
   Status Run() {
-    // Signal watcher: asio signal_set on a dedicated io_context/thread;
-    // both SIGINT and SIGTERM trigger a graceful drain.
-    asio::io_context signal_ctx;
-    asio::signal_set signals(signal_ctx, SIGINT, SIGTERM);
-    signals.async_wait(
-        [impl = this](const std::error_code&, int) { impl->Shutdown(); });
-    std::thread signal_thread([&signal_ctx] { signal_ctx.run(); });
+    RegisterSignals();
 
     const std::error_code ec = server_.sync_start();  // Blocks until stop().
 
-    signal_ctx.stop();
-    signal_thread.join();
+    StopSignals();
     if (shutdown_thread_.joinable()) shutdown_thread_.join();
     // A normal stop surfaces as operation_aborted on the accept loop —
     // only anything else is a failure.
@@ -154,6 +149,24 @@ class HttpServer::Impl {
   }
 
  private:
+  /// Arms the SIGINT/SIGTERM watcher: a signal_set on a dedicated
+  /// io_context run by its own thread; both signals trigger Shutdown()
+  /// (the graceful drain). Run()-only, paired with StopSignals() —
+  /// the set is created lazily so asio's signal registration happens
+  /// exactly when serving starts, as before.
+  void RegisterSignals() {
+    signals_.emplace(signal_ctx_, SIGINT, SIGTERM);
+    signals_->async_wait(
+        [impl = this](const std::error_code&, int) { impl->Shutdown(); });
+    signal_thread_ = std::thread([this] { signal_ctx_.run(); });
+  }
+
+  /// Stops the signal watcher and joins its thread. Idempotent.
+  void StopSignals() {
+    signal_ctx_.stop();  // No-op when never run.
+    if (signal_thread_.joinable()) signal_thread_.join();
+  }
+
   /// Transport-level configuration, grounded in coro_http's semantics
   /// (defaults in brackets):
   ///
@@ -188,11 +201,11 @@ class HttpServer::Impl {
                      << " io_threads=" << config_.io_threads;
   }
 
-  /// Mounts one entry with a compile-time method; the runtime
+  /// Registers one entry with a compile-time method; the runtime
   /// (method × auth) dispatch expands into coro_http's template
   /// parameters here.
   template <cin::http_method Method>
-  void MountOne(const Router::Entry& entry, const BearerAuthAspect& auth) {
+  void RegisterRoute(const Router::Entry& entry, const BearerAuthAspect& auth) {
     if (entry.require_auth) {
       server_.set_http_handler<Method>(entry.path, entry.invoke, auth);
     } else {
@@ -200,7 +213,7 @@ class HttpServer::Impl {
     }
   }
 
-  void MountRoutes() {
+  void RegisterRoutes() {
     // Invariants guaranteed by the assembly (routes.cc): a non-empty
     // table of GET/POST entries. Asserted, not runtime-validated.
     assert(!router_.entries().empty());
@@ -208,10 +221,10 @@ class HttpServer::Impl {
     for (const Router::Entry& entry : router_.entries()) {
       switch (entry.method) {
         case cin::http_method::GET:
-          MountOne<cin::http_method::GET>(entry, auth);
+          RegisterRoute<cin::http_method::GET>(entry, auth);
           break;
         case cin::http_method::POST:
-          MountOne<cin::http_method::POST>(entry, auth);
+          RegisterRoute<cin::http_method::POST>(entry, auth);
           break;
         default:
           assert(false && "HttpServer: unsupported route method");
@@ -230,6 +243,13 @@ class HttpServer::Impl {
   cin::coro_http_server server_;
   std::atomic<bool> shutdown_started_{false};
   std::thread shutdown_thread_;
+  // Signal watcher state: armed by RegisterSignals (Run-only), torn
+  // down by StopSignals before anything else unwinds. Declaration
+  // order matters: the thread joins first, and the signal_set (which
+  // references the io_context) dies before it.
+  asio::io_context signal_ctx_;
+  std::optional<asio::signal_set> signals_;
+  std::thread signal_thread_;
 };
 
 HttpServer::HttpServer(ServerConfig config, Router router, ServerState& state)
