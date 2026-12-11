@@ -7,7 +7,7 @@
 #include <utility>
 
 #include "asio.hpp"
-#include "server/serving_types.h"
+#include "inferx/core/task_poster.h"
 #include "ylt/coro_http/coro_http_server.hpp"
 
 namespace inferx::server::http {

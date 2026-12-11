@@ -13,6 +13,7 @@
 #include "absl/synchronization/mutex.h"
 #include "inferx/config/model_config.h"
 #include "inferx/core/status.h"
+#include "inferx/core/task_poster.h"
 #include "inferx/tokenizer/tokenizer.h"
 #include "server/serving_types.h"
 

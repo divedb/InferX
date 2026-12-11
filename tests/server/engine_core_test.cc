@@ -4,15 +4,15 @@
 #include <utility>
 #include <vector>
 
-#include "server/engine_core.h"
-#include "server/inference_service.h"
-#include "server/request_stream.h"
-#include "server/serving_types.h"
+#include "inferx/core/task_poster.h"
+#include "inferx/engine/engine_core.h"
+#include "inferx/engine/inference_service.h"
+#include "inferx/engine/request_stream.h"
 
 // Unit tests for the EngineCore API stub: id minting and the
 // RequestStream terminal semantics (the real engine thread loop lands
 // with the engine integration; see docs/server_design.md).
-namespace inferx::server {
+namespace inferx {
 namespace {
 
 TaskPoster NullPoster() {

@@ -1,11 +1,11 @@
-#include "server/engine_core.h"
+#include "inferx/engine/engine_core.h"
 
 #include <utility>
 
 #include "inferx/core/logging.h"
 #include "inferx/engine/request.h"
 
-namespace inferx::server {
+namespace inferx {
 
 // ---------------------------------------------------------------------------
 // EngineCore
@@ -32,7 +32,7 @@ RequestId EngineCore::AllocateId() {
 
 StatusOr<RequestStream> EngineCore::Submit(GenerateRequest request,
                                            TaskPoster poster) {
-  // Serving spec → engine request: the one place the boundary is
+  // Client spec → engine request: the one place the boundary is
   // crossed. The engine's mutable Request (scheduler state machine)
   // stays inside this translation.
   Request engine_request(request.id, std::move(request.prompt_tokens),
@@ -89,4 +89,4 @@ void EngineCore::WaitStopped() {
   // TODO(engine): join the engine thread.
 }
 
-}  // namespace inferx::server
+}  // namespace inferx

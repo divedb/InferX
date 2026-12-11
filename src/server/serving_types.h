@@ -1,9 +1,7 @@
 #ifndef INFERX_SERVER_SERVING_TYPES_H_
 #define INFERX_SERVER_SERVING_TYPES_H_
 
-#include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -48,16 +46,9 @@ struct EmbeddingResult {
   std::uint32_t prompt_tokens = 0;
 };
 
-// ---------------------------------------------------------------------------
-// TaskPoster — event-loop abstraction. The HTTP layer constructs it from
-// the handler's trantor loop; framework-free code uses it to post work
-// and arm timers (and to resume suspended coroutines) without importing
-// any framework header.
-
-struct TaskPoster {
-  std::function<void(std::function<void()>)> post;
-  std::function<void(std::function<void()>, double delay_seconds)> post_after;
-};
+// TaskPoster (the event-loop abstraction producers use to resume
+// consumers) lives in inferx/core/task_poster.h — shared with the
+// engine's client services (docs/server_design.md §2).
 
 // ---------------------------------------------------------------------------
 // Request metadata for response formatting.

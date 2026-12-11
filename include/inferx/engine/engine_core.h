@@ -1,5 +1,5 @@
-#ifndef INFERX_SERVER_ENGINE_CORE_H_
-#define INFERX_SERVER_ENGINE_CORE_H_
+#ifndef INFERX_ENGINE_ENGINE_CORE_H_
+#define INFERX_ENGINE_ENGINE_CORE_H_
 
 #include <atomic>
 #include <cstddef>
@@ -13,10 +13,10 @@
 #include "inferx/config/parallel_config.h"
 #include "inferx/config/scheduler_config.h"
 #include "inferx/core/status.h"
+#include "inferx/engine/inference_service.h"
 #include "inferx/engine/request_types.h"
-#include "server/inference_service.h"
 
-namespace inferx::server {
+namespace inferx {
 
 /// \brief The in-process InferenceService over the real engine: a
 ///        background engine thread running the scheduler loop plus the
@@ -26,9 +26,8 @@ namespace inferx::server {
 /// InferenceService/RequestStream API is complete enough that the
 /// engine could live behind an IPC/RPC implementation without touching
 /// the HTTP layer. EngineCore is the single translation point between
-/// the serving layer's GenerateRequest and the engine's internal
-/// (mutable, scheduler-owned) Request — no engine type escapes this
-/// class.
+/// a client's GenerateRequest and the engine's internal (mutable,
+/// scheduler-owned) Request — no engine type escapes this class.
 ///
 /// CURRENT STATE: API shape only. Submit fails every request through the
 /// stream's normal terminal path (kError/UnimplementedError) so the HTTP
@@ -66,12 +65,12 @@ class EngineCore : public InferenceService {
   /// \brief Cancels a request (idempotent; unknown ids ignored).
   void Cancel(RequestId id) override;
 
-  // ---- Lifecycle (owned by the composition root; ServerStack after
-  //      Step 4 — handlers never see these) --------------------------------
+  // ---- Lifecycle (owned by the serving stack's assembly root;
+  //      handlers never see these) ----------------------------------------
 
   /// \brief Engine failure hook: invoked once, from the engine thread,
-  ///        when a fatal engine error forces shutdown. RunServe wires it
-  ///        to HttpServer::RequestShutdown().
+  ///        when a fatal engine error forces shutdown. ServerStack wires
+  ///        it to HttpServer::RequestShutdown().
   void SetFailureHook(std::function<void(Status)> on_failure);
 
   /// \brief Test seam: fires the failure hook exactly as the engine
@@ -89,6 +88,6 @@ class EngineCore : public InferenceService {
   std::function<void(Status)> failure_hook_;
 };
 
-}  // namespace inferx::server
+}  // namespace inferx
 
-#endif  // INFERX_SERVER_ENGINE_CORE_H_
+#endif  // INFERX_ENGINE_ENGINE_CORE_H_

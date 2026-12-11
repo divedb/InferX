@@ -42,8 +42,8 @@ resumes on the handler's IO loop.
   jobs never suspend, so a worker-side coroutine runtime would add
   machinery without adding value.
 - Everything below `src/server/http/` is framework-free: the only
-  event-loop abstraction crossing the boundary is `TaskPoster`
-  (`serving_types.h`). §12.6 refines this rule for the composition root.
+  event-loop abstraction crossing layer boundaries is `TaskPoster`
+  (`inferx/core/task_poster.h`). §12.6 states the full boundary rules.
 
 **Current state**: the coro_http frontend, the tokenizer pool, and the
 `EngineCore`/`RequestStream` protocol are implemented; `EngineCore` is
@@ -53,7 +53,7 @@ in §12 is in progress; the step plan is §13.
 
 ---
 
-## 2. Data Types (`src/server/serving_types.h`)
+## 2. Data Types (`src/server/serving_types.h`, `inferx/core/task_poster.h`)
 
 Result types shared with OpenAI formatting:
 
@@ -75,13 +75,12 @@ struct TokenizeResult  { std::vector<TokenId> tokens; uint32_t count; };
 struct DetokenizeResult{ std::string text; };
 struct EmbeddingResult { std::vector<float> embedding; uint32_t prompt_tokens; };
 
-struct TaskPoster {                      // event-loop abstraction
-  std::function<void(std::function<void()>)> post;
-  std::function<void(std::function<void()>, double delay_seconds)> post_after;
-};
-
 struct RequestMeta { std::string id, model; int64_t created; };
 ```
+
+(`TaskPoster`, the event-loop abstraction both the engine services and
+the tokenizer pool use to resume consumers, lives in
+`inferx/core/task_poster.h` — shared by every layer, owned by none.)
 
 Encode jobs (`tokenizer_pool.h`) and engine stream events
 (`request_stream.h`):
@@ -150,11 +149,12 @@ class TokenizerPool {
 
 ## 4. InferenceService / EngineCore / RequestStream
 
-`request_stream.h` holds the delivery protocol (`StreamEvent`, the
-consumer-side `RequestStream`, the producer-side
-`RequestStreamProducer`); `inference_service.h` holds the boundary
-interface plus the immutable `GenerateRequest` submission spec — the
-serving layer's only view of the engine:
+The engine owns its client API (public headers in
+`include/inferx/engine/`, the adapter in `src/engine/`): the serving
+stack sees only these. `request_stream.h` holds the delivery protocol
+(`StreamEvent`, the consumer-side `RequestStream`, the producer-side
+`RequestStreamProducer`); `inference_service.h` holds the interface
+plus the immutable `GenerateRequest` submission spec:
 
 ```cpp
 struct GenerateRequest {              // immutable submission spec
@@ -164,7 +164,7 @@ struct GenerateRequest {              // immutable submission spec
   double arrival_time;                // 0.0 = unset today
 };
 
-class InferenceService {              // EngineCore implements it
+class InferenceService {              // the engine's client API
  public:
   virtual RequestId AllocateId() = 0;
   virtual StatusOr<RequestStream> Submit(GenerateRequest request,
@@ -180,13 +180,15 @@ class RequestStream {
 };
 ```
 
-`EngineCore` (`engine_core.{h,cc}`) is the in-process implementation: a
+`EngineCore` (`include/inferx/engine/engine_core.h`,
+`src/engine/engine_core.cc`) is the in-process implementation: a
 background engine thread running the scheduler loop plus the
 submit/cancel surface above, plus owner-side lifecycle
 (`Create/SetFailureHook/RequestStop/WaitStopped`). It is the single
 translation point between `GenerateRequest` and the engine's internal
-mutable Request — no engine type escapes it (`engine_core.h` includes
-no engine headers beyond the shared request vocabulary).
+mutable Request — no engine type escapes it. `src/server/` contains no
+engine adapter: its only engine-facing includes are the three public
+headers above.
 
 - `Submit` pins the caller's event loop (the `TaskPoster`): every event
   delivery and `Next()` resumption happens there. The engine thread
@@ -486,7 +488,8 @@ include/inferx/server/serve.h    // ServeConfig + RunServe declaration.
 
 ```
 http/ ──► TokenizerPool ──► Tokenizer (inferx::tokenizer)
-   └───► EngineCore ──► Request/Scheduler (inferx::engine)
+   └───► InferenceService/EngineCore (inferx::engine client API)
+              └───► Request/Scheduler (engine internals, never escape)
 ```
 
 - `http/` is the only coro_http/yalantinglibs touchpoint (a PRIVATE
@@ -505,9 +508,10 @@ http/ ──► TokenizerPool ──► Tokenizer (inferx::tokenizer)
 
 This section records the agreed refactor direction. Items marked TARGET
 do not exist yet; each completed step in §13 moves the tree towards them
-and updates the affected sections above. Steps 1–4 have landed: every
-interface below is current except where noted (remaining TARGET: the
-engine integration, Step 5). Everything
+and updates the affected sections above. Steps 1–4 (plus the Step 4.5
+boundary relocation) have landed: every interface below is current
+except where noted (remaining TARGET: the engine integration, Step 5).
+Everything
 in §1–§11 that the refactor keeps (RequestStream/TaskPoster protocol,
 coroutine-as-session, tokenizer pool, openai_format,
 dependency-direction rules) is final.
@@ -531,7 +535,7 @@ dependency-direction rules) is final.
 | `Router` | route table + handler registry (owns `unique_ptr<HttpHandler>`); per-route auth flag | handler construction arguments |
 | `XxxHttpHandler` | one endpoint; coroutine-as-session; SSE write-back | admission counters, drain phase |
 | `ServerState` | inflight count, drain phase, `Admit()`/`BeginDrain()`, RAII `Guard` | — |
-| `InferenceService` | serving-side inference boundary: `Submit`/`Cancel`/health & stats | HTTP types |
+| `InferenceService` | the engine's client API (`include/inferx/engine`): `Submit`/`Cancel`/id minting; stats join with the engine integration | HTTP types |
 | `EngineCore` (implements `InferenceService`) | engine thread + Scheduler/ModelRunner loop; `RequestId → RequestStream` routing; Abort forwarding; backpressure; failure hook | HTTP/protocol formatting |
 | `TokenizerPool` | unchanged (§3) | — |
 | `openai_format` | unchanged (pure parse/format) | — |
@@ -551,7 +555,8 @@ class ServerState {
                                       // endpoints) or ungated (tracked)
 };
 
-// src/server/inference_service.h — framework-free (landed, Step 3)
+// include/inferx/engine/inference_service.h — framework-free
+// (landed Step 3; relocated to the engine layer in Step 4.5)
 struct GenerateRequest {              // immutable submission spec
   RequestId id;
   std::vector<TokenId> prompt_tokens;
@@ -641,11 +646,15 @@ ModelRunner stay oblivious to the serving stack.
 ### 12.6 Boundary rules
 
 - No framework types in public headers outside `src/server/http/`
-  (`TaskPoster` remains the only event-loop abstraction).
+  (`TaskPoster`, in `inferx/core`, remains the only event-loop
+  abstraction crossing layers).
 - The composition root's .cc files may include `http/` headers — they
   consume the frontend but never re-export framework types
   (`ServerStack`'s own header stays pimpl-clean).
-- The engine never links the serving stack (`inferx_assert_not_linked`).
+- The engine never links the serving stack (`inferx_assert_not_linked`);
+  the engine instead owns its client API (`include/inferx/engine`:
+  InferenceService, RequestStream, EngineCore), which the serving stack
+  consumes. `src/server/` includes no engine headers beyond those three.
 - Per-request state lives in handler coroutine frames; the only
   cross-request mutable serving state is `ServerState`.
 
@@ -705,6 +714,18 @@ is unchanged unless stated, and this document is updated with it.
   `engine_core.h` gained a `FireFailureHookForTest` seam; the new
   `server_stack_test` covers the no-engine 404s, the stub engine's 500
   path, and the failure hook draining the frontend (Run returns OK).
+- [x] **Step 4.5 — boundary relocation** — the engine-facing boundary
+  moved from `src/server/` to the engine layer: `request_stream.h`,
+  `inference_service.h`, and `engine_core.h` are now public engine
+  headers (`include/inferx/engine/`), `engine_core.cc` lives in
+  `src/engine/`, and `TaskPoster` moved to
+  `include/inferx/core/task_poster.h` (shared by the engine services
+  and the tokenizer pool, owned by neither layer). Namespaces changed
+  `inferx::server::` → `inferx::` for the moved types; `src/server/` is
+  now purely serving (http, tokenizer pool, state, stack, serving
+  types). The engine library gained `absl::synchronization`; the
+  not-linked assertion still holds. Zero behavior change.
+
 - [ ] **Step 5** — engine integration (a separate track from the
   refactor proper): `EngineCore::Create`'s real engine thread, event
   delivery into `RequestStream`, `Abort` → `Scheduler::AbortRequests`,

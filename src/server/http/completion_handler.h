@@ -17,7 +17,7 @@
 #include "openai_format.h"
 #include "respond.h"
 #include "task_poster.h"
-#include "server/inference_service.h"
+#include "inferx/engine/inference_service.h"
 #include "server/server_state.h"
 #include "server/serving_types.h"
 #include "server/tokenizer_pool.h"

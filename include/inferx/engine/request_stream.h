@@ -1,5 +1,5 @@
-#ifndef INFERX_SERVER_REQUEST_STREAM_H_
-#define INFERX_SERVER_REQUEST_STREAM_H_
+#ifndef INFERX_ENGINE_REQUEST_STREAM_H_
+#define INFERX_ENGINE_REQUEST_STREAM_H_
 
 #include <coroutine>
 #include <cstddef>
@@ -13,11 +13,11 @@
 
 #include "absl/synchronization/mutex.h"
 #include "inferx/core/status.h"
+#include "inferx/core/task_poster.h"
 #include "inferx/engine/request_types.h"
 #include "inferx/tokenizer/id.h"
-#include "server/serving_types.h"
 
-namespace inferx::server {
+namespace inferx {
 
 /// \brief One delivery on a RequestStream: an incremental output-token
 ///        batch, or the terminal event (exactly once, always last).
@@ -227,6 +227,6 @@ inline void RequestStreamProducer::SetAbortHook(
   state_->abort_hook = std::move(hook);
 }
 
-}  // namespace inferx::server
+}  // namespace inferx
 
-#endif  // INFERX_SERVER_REQUEST_STREAM_H_
+#endif  // INFERX_ENGINE_REQUEST_STREAM_H_

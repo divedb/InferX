@@ -7,7 +7,7 @@
 #include <utility>
 
 #include "fake_tokenizer.h"
-#include "server/engine_core.h"
+#include "inferx/engine/engine_core.h"
 #include "server/server_stack.h"
 #include "server/tokenizer_pool.h"
 #include "ylt/coro_http/coro_http_client.hpp"

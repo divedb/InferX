@@ -7,10 +7,15 @@
 #include "inferx/sampling/sampling_params.h"
 #include "router.h"
 
+namespace inferx {
+
+class InferenceService;
+
+}  // namespace inferx
+
 namespace inferx::server {
 
 class TokenizerPool;
-class InferenceService;
 class ServerState;
 
 }  // namespace inferx::server

@@ -12,9 +12,9 @@ namespace inferx {
 
 /// \brief Unique identifier for a request.
 ///
-/// Shared by the scheduler's Request, the serving boundary
-/// (engine/engine_client.h), and their implementations; one alias so the
-/// id spaces cannot drift apart.
+/// Shared by the scheduler's Request, the engine's client boundary
+/// (inferx/engine/inference_service.h), and their implementations; one
+/// alias so the id spaces cannot drift apart.
 using RequestId = std::uint64_t;
 
 /// \brief Lifecycle state of a request.

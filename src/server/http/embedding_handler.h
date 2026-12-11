@@ -8,10 +8,15 @@
 
 #include "http_handler.h"
 
+namespace inferx {
+
+class InferenceService;
+
+}  // namespace inferx
+
 namespace inferx::server {
 
 class TokenizerPool;
-class InferenceService;
 class ServerState;
 
 }  // namespace inferx::server

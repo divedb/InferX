@@ -1,23 +1,23 @@
-#ifndef INFERX_SERVER_INFERENCE_SERVICE_H_
-#define INFERX_SERVER_INFERENCE_SERVICE_H_
+#ifndef INFERX_ENGINE_INFERENCE_SERVICE_H_
+#define INFERX_ENGINE_INFERENCE_SERVICE_H_
 
 #include <cstdint>
 #include <vector>
 
 #include "inferx/core/status.h"
+#include "inferx/core/task_poster.h"
+#include "inferx/engine/request_stream.h"
 #include "inferx/engine/request_types.h"
 #include "inferx/sampling/sampling_params.h"
 #include "inferx/tokenizer/id.h"
-#include "server/request_stream.h"
-#include "server/serving_types.h"
 
-namespace inferx::server {
+namespace inferx {
 
 /// \brief The immutable submission spec for one inference request: what
-///        the serving layer hands the engine. The engine's internal
-///        mutable Request (scheduler state machine) never crosses this
+///        a client hands the engine. The engine's internal mutable
+///        Request (scheduler state machine) never crosses this
 ///        boundary — EngineCore translates between the two
-///        (docs/server_design.md §12.2).
+///        (docs/server_design.md §4).
 struct GenerateRequest {
   /// Engine-assigned unique id (InferenceService::AllocateId).
   RequestId id = 0;
@@ -30,11 +30,11 @@ struct GenerateRequest {
   double arrival_time = 0.0;
 };
 
-/// \brief The serving-side inference boundary: everything the endpoint
-///        handlers see of the engine. EngineCore implements it
-///        in-process; the API is complete enough that an IPC/RPC
-///        implementation could replace it without touching the HTTP
-///        layer (docs/server_design.md §12.2).
+/// \brief The engine's client API: everything the serving layer sees
+///        of the engine. EngineCore implements it in-process; the API
+///        is complete enough that an IPC/RPC implementation could
+///        replace it without touching the HTTP layer
+///        (docs/server_design.md §4).
 ///
 /// Threading: all methods are thread-safe.
 class InferenceService {
@@ -60,6 +60,6 @@ class InferenceService {
   virtual void Cancel(RequestId id) = 0;
 };
 
-}  // namespace inferx::server
+}  // namespace inferx
 
-#endif  // INFERX_SERVER_INFERENCE_SERVICE_H_
+#endif  // INFERX_ENGINE_INFERENCE_SERVICE_H_

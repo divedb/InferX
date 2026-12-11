@@ -5,9 +5,8 @@
 #include <utility>
 #include <vector>
 
-#include "server/inference_service.h"
-#include "server/request_stream.h"
-#include "server/serving_types.h"
+#include "inferx/engine/inference_service.h"
+#include "inferx/engine/request_stream.h"
 
 namespace inferx::server {
 

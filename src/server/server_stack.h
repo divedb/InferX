@@ -6,10 +6,15 @@
 #include "inferx/core/status.h"
 #include "inferx/server/serve.h"
 
+namespace inferx {
+
+class EngineCore;
+
+}  // namespace inferx
+
 namespace inferx::server {
 
 class TokenizerPool;
-class EngineCore;
 
 /// \brief The serving application: the assembly root and lifecycle
 ///        owner (docs/server_design.md §12.2).
