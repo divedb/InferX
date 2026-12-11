@@ -3,7 +3,6 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
-#include <optional>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -108,16 +107,25 @@ class HttpServer::Impl {
   }
 
   ~Impl() {
-    StopSignals();
     if (shutdown_thread_.joinable()) shutdown_thread_.join();
   }
 
   Status Run() {
-    RegisterSignals();
+    // Signal watcher: asio signal_set on a dedicated io_context/thread;
+    // both SIGINT and SIGTERM trigger a graceful drain. Locals on
+    // purpose — self-contained lifetime covering exactly the serving
+    // window, and asio's signal registration happens only while
+    // serving (a pre-Run SIGINT keeps its default disposition).
+    asio::io_context signal_ctx;
+    asio::signal_set signals(signal_ctx, SIGINT, SIGTERM);
+    signals.async_wait(
+        [impl = this](const std::error_code&, int) { impl->Shutdown(); });
+    std::thread signal_thread([&signal_ctx] { signal_ctx.run(); });
 
     const std::error_code ec = server_.sync_start();  // Blocks until stop().
 
-    StopSignals();
+    signal_ctx.stop();
+    signal_thread.join();
     if (shutdown_thread_.joinable()) shutdown_thread_.join();
     // A normal stop surfaces as operation_aborted on the accept loop —
     // only anything else is a failure.
@@ -149,24 +157,6 @@ class HttpServer::Impl {
   }
 
  private:
-  /// Arms the SIGINT/SIGTERM watcher: a signal_set on a dedicated
-  /// io_context run by its own thread; both signals trigger Shutdown()
-  /// (the graceful drain). Run()-only, paired with StopSignals() —
-  /// the set is created lazily so asio's signal registration happens
-  /// exactly when serving starts, as before.
-  void RegisterSignals() {
-    signals_.emplace(signal_ctx_, SIGINT, SIGTERM);
-    signals_->async_wait(
-        [impl = this](const std::error_code&, int) { impl->Shutdown(); });
-    signal_thread_ = std::thread([this] { signal_ctx_.run(); });
-  }
-
-  /// Stops the signal watcher and joins its thread. Idempotent.
-  void StopSignals() {
-    signal_ctx_.stop();  // No-op when never run.
-    if (signal_thread_.joinable()) signal_thread_.join();
-  }
-
   /// Transport-level configuration, grounded in coro_http's semantics
   /// (defaults in brackets):
   ///
@@ -243,13 +233,6 @@ class HttpServer::Impl {
   cin::coro_http_server server_;
   std::atomic<bool> shutdown_started_{false};
   std::thread shutdown_thread_;
-  // Signal watcher state: armed by RegisterSignals (Run-only), torn
-  // down by StopSignals before anything else unwinds. Declaration
-  // order matters: the thread joins first, and the signal_set (which
-  // references the io_context) dies before it.
-  asio::io_context signal_ctx_;
-  std::optional<asio::signal_set> signals_;
-  std::thread signal_thread_;
 };
 
 HttpServer::HttpServer(ServerConfig config, Router router, ServerState& state)
