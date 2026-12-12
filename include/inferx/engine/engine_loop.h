@@ -88,7 +88,7 @@ class EngineLoop {
   EngineLoop& operator=(const EngineLoop&) = delete;
 
   /// \brief The submission surface (HTTP threads push here).
-  [[nodiscard]] StatusOr<RequestStream> Submit(GenerateRequest request,
+  [[nodiscard]] StatusOr<RequestStream> Submit(Request request,
                                                 TaskPoster poster);
 
   EngineCommandQueue& queue() { return *queue_; }
@@ -132,9 +132,8 @@ class EngineLoop {
   /// Applies every queued command to the scheduler. Sets stop_ on Stop.
   void DrainCommands();
 
-  /// One command's submit: translate to the engine Request on this
-  /// thread (P2-11), admit, register the stream — or deliver the
-  /// rejection as the stream's terminal.
+  /// Move the request into the scheduler and register its stream only
+  /// on success. A rejection goes to the submitting producer alone.
   void SubmitToScheduler(SubmitCommand& submit);
 
   /// Output backpressure (docs/design_review.md §5.6): a request whose

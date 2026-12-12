@@ -30,18 +30,16 @@ EngineLoop::~EngineLoop() = default;
 
 Scheduler& EngineLoop::scheduler() { return *scheduler_; }
 
-StatusOr<RequestStream> EngineLoop::Submit(GenerateRequest request, TaskPoster poster) {
-  if (request.arrival_time == 0.0) {
-    const auto now = std::chrono::steady_clock::now().time_since_epoch();
-    request.arrival_time = std::chrono::duration<double>(now).count();
-  }
-  const RequestId id = request.id;
+StatusOr<RequestStream> EngineLoop::Submit(Request request, TaskPoster poster) {
+  const RequestId id = request.GetRequestId();
   RequestStreamProducer producer{std::move(poster)};
   // Publish the stream only after acceptance. A failed submit must never
   // cancel an existing request, even if the caller reused its ID.
   INFERX_RETURN_IF_ERROR(queue_->Push(SubmitCommand{std::move(request), producer}));
   producer.SetAbortHook([weak = std::weak_ptr(queue_), id] {
-    if (auto queue = weak.lock()) (void)queue->Push(CancelCommand{id});
+    if (auto queue = weak.lock()) {
+      (void)queue->Push(CancelCommand{.id = id, .from_stream = true});
+    }
   });
   return producer.MakeStream();
 }
@@ -121,6 +119,9 @@ void EngineLoop::DrainCommands() {
     if (auto* submit = std::get_if<SubmitCommand>(&command)) {
       SubmitToScheduler(*submit);
     } else if (auto* cancel = std::get_if<CancelCommand>(&command)) {
+      // A cancelled submission can be rejected (e.g. duplicate ID) before
+      // its queued cancel reaches us. Leave the original stream alone.
+      if (cancel->from_stream && !outputs_.CancellationRequested(cancel->id)) return;
       // The abort lands in the scheduler now; the kAborted terminal
       // flows through the finish pass of this (or the next) step.
       const std::uint64_t ids[] = {cancel->id};
@@ -142,20 +143,14 @@ void EngineLoop::DrainCommands() {
 }
 
 void EngineLoop::SubmitToScheduler(SubmitCommand& submit) {
-  // The one place a client spec becomes the engine's mutable Request,
-  // on the engine thread (P2-11: the Request belongs here, not to the
-  // submitting HTTP thread).
-  Request request(submit.request.id, std::move(submit.request.prompt_tokens),
-                  std::move(submit.request.sampling), submit.request.arrival_time);
-  const Status admitted = scheduler_->AddRequest(std::move(request));
+  const RequestId id = submit.request.GetRequestId();
+  const Status admitted = scheduler_->AddRequest(std::move(submit.request));
   if (admitted.ok()) {
-    outputs_.Register(submit.request.id, submit.producer);
-    INFERX_VLOG(1) << "engine admitted request " << submit.request.id;
+    outputs_.Register(id, submit.producer);
+    INFERX_VLOG(1) << "engine admitted request " << id;
   } else {
-    // Admission rejection reaches the client through the stream's
-    // normal terminal path — the handler answers 503, not a hang.
     OutputProcessor::DeliverError(submit.producer, admitted);
-    INFERX_LOG(WARNING) << "engine rejected request " << submit.request.id
+    INFERX_LOG(WARNING) << "engine rejected request " << id
                         << ": " << admitted;
   }
 }

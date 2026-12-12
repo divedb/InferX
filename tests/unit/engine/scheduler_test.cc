@@ -10,6 +10,7 @@
 
 
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -70,6 +71,62 @@ ModelRunnerOutput ResultFor(const SchedulerOutput& output, TokenId token) {
     result.samples.push_back(std::move(sample));
   }
   return result;
+}
+
+TEST_F(SchedulerTest, OnlyFreshRequestsEnterTheWaitingQueue) {
+  MakeScheduler(SchedulerConfig{});
+  auto reject = [&](Request request) {
+    EXPECT_EQ(scheduler_->AddRequest(std::move(request)).code(),
+              absl::StatusCode::kFailedPrecondition);
+    EXPECT_FALSE(scheduler_->HasRequests());
+  };
+
+  Request running{1, {1}};
+  ASSERT_TRUE(running.MarkRunning().ok());
+  reject(std::move(running));
+  Request finished{1, {1}};
+  ASSERT_TRUE(finished.Finish(FinishReason::kAborted).ok());
+  reject(std::move(finished));
+  Request replay{1, {1}};
+  ASSERT_TRUE(replay.MarkRunning().ok());
+  ASSERT_TRUE(replay.Preempt().ok());
+  ASSERT_TRUE(replay.MarkWaiting().ok());
+  reject(std::move(replay));
+  Request paused{1, {1}};
+  paused.SetPaused(true);
+  reject(std::move(paused));
+  Request computed{1, {1}};
+  computed.SetNumComputedTokens(1);
+  reject(std::move(computed));
+  Request cached{1, {1}};
+  cached.SetNumCachedTokens(0);
+  reject(std::move(cached));
+
+  ASSERT_TRUE(scheduler_->AddRequest(Request{1, {1}}).ok());
+}
+
+TEST_F(SchedulerTest, QueueOverflowDoesNotReserveRejectedId) {
+  SchedulerConfig config;
+  config.queue_capacity = 1;
+  MakeScheduler(config);
+  ASSERT_TRUE(scheduler_->AddRequest(Request{1, {1}}).ok());
+  EXPECT_EQ(scheduler_->AddRequest(Request{2, {2}}).code(),
+            absl::StatusCode::kResourceExhausted);
+  ASSERT_TRUE(scheduler_->Schedule().ok());
+  EXPECT_TRUE(scheduler_->AddRequest(Request{2, {2}}).ok());
+}
+
+TEST_F(SchedulerTest, IdReservedUntilFinishedRequestIsCollected) {
+  MakeScheduler(SchedulerConfig{});
+  auto add = [&] { return scheduler_->AddRequest(Request{7, {1}}); };
+  ASSERT_TRUE(add().ok());
+  EXPECT_EQ(add().code(), absl::StatusCode::kAlreadyExists);
+  ASSERT_TRUE(scheduler_->Schedule().ok());
+  EXPECT_EQ(add().code(), absl::StatusCode::kAlreadyExists);
+  ASSERT_EQ(scheduler_->AbortRequests({7}).size(), 1u);
+  EXPECT_EQ(add().code(), absl::StatusCode::kAlreadyExists);
+  ASSERT_TRUE(scheduler_->PopFinished());
+  EXPECT_TRUE(add().ok());
 }
 
 TEST_F(SchedulerTest, FailedAdmissionAndAbortDoNotLeakBlocks) {

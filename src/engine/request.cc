@@ -1,8 +1,22 @@
 #include "inferx/engine/request.h"
 
+#include <chrono>
 #include <utility>
 
 namespace inferx {
+
+Request::Request(RequestId id, std::vector<TokenId> prompt,
+                 sampling::SamplingParams params, double arrival_time)
+    : id_(id),
+      all_token_ids_(std::move(prompt)),
+      num_prompt_tokens_(static_cast<int>(all_token_ids_.size())),
+      sampling_params_(std::move(params)),
+      arrival_time_(arrival_time) {
+  if (arrival_time_ == 0.0) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    arrival_time_ = std::chrono::duration<double>(now).count();
+  }
+}
 
 Status Request::AppendOutput(absl::Span<const TokenId> token_ids) {
   if (status_ != RequestStatus::kRunning) {

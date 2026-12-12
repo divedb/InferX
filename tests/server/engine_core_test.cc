@@ -31,8 +31,7 @@ TEST(EngineCoreTest, AllocateIdsMonotonically) {
 
 TEST(EngineCoreTest, StubSubmitDeliversErrorTerminal) {
   auto engine = EngineCore::CreateForTest();
-  auto stream = engine->Submit(GenerateRequest{.id = engine->AllocateId(),
-                                                .prompt_tokens = {1, 2, 3}},
+  auto stream = engine->Submit(Request{engine->AllocateId(), {1, 2, 3}},
                                NullPoster());
   ASSERT_TRUE(stream.ok()) << stream.status();
 
@@ -55,8 +54,7 @@ TEST(EngineCoreTest, StubSubmitDeliversErrorTerminal) {
 
 TEST(EngineCoreTest, CancelAfterTerminalIsHarmless) {
   auto engine = EngineCore::CreateForTest();
-  auto stream = engine->Submit(GenerateRequest{.id = engine->AllocateId(),
-                                                .prompt_tokens = {5}},
+  auto stream = engine->Submit(Request{engine->AllocateId(), {5}},
                                NullPoster());
   ASSERT_TRUE(stream.ok()) << stream.status();
   stream->Cancel();
@@ -73,9 +71,7 @@ TEST(EngineCoreTest, EngineCoreIsAnInferenceService) {
   auto engine = EngineCore::CreateForTest();
   InferenceService& service = *engine;  // Interface match.
 
-  GenerateRequest request;
-  request.id = service.AllocateId();
-  request.prompt_tokens = {9};
+  Request request{service.AllocateId(), {9}};
   auto stream = service.Submit(std::move(request), NullPoster());
   ASSERT_TRUE(stream.ok()) << stream.status();
   auto awaiter = stream->Next();

@@ -24,7 +24,7 @@ class FakeInferenceService : public InferenceService {
     return next_id_.fetch_add(1, std::memory_order_relaxed);
   }
 
-  StatusOr<RequestStream> Submit(GenerateRequest request,
+  StatusOr<RequestStream> Submit(Request request,
                                  TaskPoster poster) override {
     RequestStreamProducer producer{std::move(poster)};
     RequestStream stream = producer.MakeStream();
@@ -36,8 +36,7 @@ class FakeInferenceService : public InferenceService {
     StreamEvent terminal;
     terminal.terminal = true;
     terminal.reason = FinishReason::kStopped;
-    terminal.num_prompt_tokens =
-        static_cast<int>(request.prompt_tokens.size());
+    terminal.num_prompt_tokens = request.NumPromptTokens();
     producer.Push(std::move(terminal));
     return stream;
   }

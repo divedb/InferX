@@ -33,7 +33,7 @@ class EngineCore::Impl {
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
 
-  StatusOr<RequestStream> Submit(GenerateRequest request, TaskPoster poster) {
+  StatusOr<RequestStream> Submit(Request request, TaskPoster poster) {
     return loop_->Submit(std::move(request), std::move(poster));
   }
 
@@ -128,23 +128,20 @@ RequestId EngineCore::AllocateId() {
   return next_id_.fetch_add(1, std::memory_order_relaxed);
 }
 
-StatusOr<RequestStream> EngineCore::Submit(GenerateRequest request,
-                                           TaskPoster poster) {
-  if (impl_ != nullptr) return impl_->Submit(std::move(request),
-                                             std::move(poster));
+StatusOr<RequestStream> EngineCore::Submit(Request request, TaskPoster poster) {
+  if (impl_ != nullptr) {
+    return impl_->Submit(std::move(request), std::move(poster));
+  }
 
   // ---- Test stub (CreateForTest): every submission fails through
   // the stream's normal terminal path so the HTTP handlers exercise
   // their complete flow without an engine behind them.
-  Request engine_request(request.id, std::move(request.prompt_tokens),
-                         std::move(request.sampling), request.arrival_time);
-
   RequestStreamProducer producer{std::move(poster)};
   RequestStream stream = producer.MakeStream();
   StreamEvent failure;
   failure.terminal = true;
   failure.reason = FinishReason::kError;
-  failure.num_prompt_tokens = engine_request.NumPromptTokens();
+  failure.num_prompt_tokens = request.NumPromptTokens();
   failure.error =
       UnimplementedError("engine not available (integration pending)");
   producer.Push(std::move(failure));

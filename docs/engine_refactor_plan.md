@@ -1,6 +1,6 @@
 # InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
 
-Step 0–2 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 3–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+Step 0–3 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 4–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
 
 ## 目标与边界
 
@@ -100,12 +100,18 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 
 ### Step 3 · 删除 GenerateRequest，统一移动 Request
 
-- [ ] 同一次提交修改 inference_service.h、engine_core.h、command_queue.h、engine_core.cc、engine_loop.cc、两个 service、fake 及其测试。暂留 InferenceService::AllocateId 以保持中间版本可编译。
-- [ ] 用 Request 替换 Submit 参数及 SubmitCommand 的成员。Request 没有默认构造函数，检查 EngineCommand 的 variant 默认构造、队列搬运、测试夹具和所有聚合初始化。
-- [ ] 在构造处补齐 arrival_time。更新 request.h 的线程说明，允许提交前独占构造，入队后仅引擎线程修改。检查 Scheduler 和 RequestQueue 现有校验，补足非初始状态、重复活动 ID 的拒绝测试。
-- [ ] EngineLoop::SubmitToScheduler 先取 GetRequestId()，再 AddRequest(std::move(...))。仅成功时注册输出，失败时向本次 producer 发送错误，保留原请求。测试桩直接读取 NumPromptTokens()。
+- [x] 同一次提交修改 inference_service.h、engine_core.h、command_queue.h、engine_core.cc、engine_loop.cc、两个 service、fake 及其测试。暂留 InferenceService::AllocateId 以保持中间版本可编译。
+- [x] 用 Request 替换 Submit 参数及 SubmitCommand 的成员。Request 没有默认构造函数，检查 EngineCommand 的 variant 默认构造、队列搬运、测试夹具和所有聚合初始化。
+- [x] 在构造处补齐 arrival_time。更新 request.h 的线程说明，允许提交前独占构造，入队后仅引擎线程修改。检查 Scheduler 和 RequestQueue 现有校验，补足非初始状态、重复活动 ID 的拒绝测试。
+- [x] EngineLoop::SubmitToScheduler 先取 GetRequestId()，再 AddRequest(std::move(...))。仅成功时注册输出，失败时向本次 producer 发送错误，保留原请求。测试桩直接读取 NumPromptTokens()。
 
 **验收**：源码和测试中无 GenerateRequest。验证 ID、时间、采样参数、prompt、拒绝路径和 move-only 队列操作。不得通过复制 token vector 解决编译问题。
+
+**验证记录**（2026-12-12）
+
+- Release 构建及 16 项相关测试通过。源码与测试已无旧提交类型。队列测试检查移动前后 prompt 存储地址相同，ID、采样参数、时间和缓存盐保持不变。Request 构造时将缺省或零到达时间替换为单调时钟时间。
+- 调度器拒绝携带运行状态的请求，ID 从成功入队保留到 PopFinished。测试覆盖队列满后重试、等待及运行期间重复 ID、待交付终态的 ID，以及取消重复流不会中止原请求。
+- 本地 Qwen3-0.6B 探针的 5 次测量各完成 64 tokens。断连请求由调度器主动中止，51 ms 采样时引擎活跃数及 HTTP 在途数均为 0。
 
 ### Step 4 · 移出 tokenizer 组件与公共类型
 
@@ -196,7 +202,7 @@ ctest --test-dir "$build_dir" -N
 ```sh
 # Step 1、3、9：队列、调度循环、输出、真实提交入口
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
-  -R '^(command_queue|output_processor|engine_loop|engine_core)_test$'
+  -R '^(request|command_queue|output_processor|engine_loop|engine_core|scheduler|scheduler_prefix|scheduler_preempt|scheduler_output|input_batch)_test$'
 
 # Step 4–7：编码、解码、会话。新测试名在对应步骤注册
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \

@@ -354,9 +354,9 @@ class HeldSessionTest : public HttpServerTest {
    public:
     Engine() : FakeInferenceService({97, 98}) {}
 
-    StatusOr<RequestStream> Submit(GenerateRequest request,
+    StatusOr<RequestStream> Submit(Request request,
                                    TaskPoster poster) override {
-      if (request.id != 1) {
+      if (request.GetRequestId() != 1) {
         return FakeInferenceService::Submit(std::move(request), std::move(poster));
       }
       RequestStreamProducer producer{std::move(poster)};

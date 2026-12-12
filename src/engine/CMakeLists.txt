@@ -26,8 +26,10 @@ inferx_add_library(
     inferx::sampling
     inferx::comm
     absl::flat_hash_map
+    absl::flat_hash_set
     absl::status
     absl::statusor
+    absl::strings
     absl::strings
     absl::synchronization
 )

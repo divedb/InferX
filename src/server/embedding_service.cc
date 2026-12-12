@@ -44,11 +44,10 @@ async_simple::coro::Lazy<void> RunSession(
   //    the session honestly at the terminal below.
   const RequestId id = deps.engine->AllocateId();
   const std::int64_t created = NowUnixSeconds();
-  GenerateRequest generate;
-  generate.id = id;
-  generate.prompt_tokens = std::move(*prompt_tokens);
-  generate.sampling.max_tokens = 1;
-  auto submitted = deps.engine->Submit(std::move(generate), poster);
+  sampling::SamplingParams params;
+  params.max_tokens = 1;
+  auto submitted = deps.engine->Submit(
+      Request{id, std::move(*prompt_tokens), std::move(params)}, poster);
   if (!submitted.ok()) {
     FailSession(producer, SessionFailurePhase::kEngine,
                 submitted.status());

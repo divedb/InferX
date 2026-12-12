@@ -57,6 +57,12 @@ class OutputProcessor {
   /// the serving layer always sees a non-OK status on failures.
   void Finish(const Request& request, Status error = OkStatus());
 
+  /// Whether the consumer of the currently registered stream cancelled.
+  bool CancellationRequested(RequestId id) const {
+    auto it = producers_.find(id);
+    return it != producers_.end() && it->second.CancellationRequested();
+  }
+
   /// \brief Delivers an error terminal for a registered request
   ///        (abort during shutdown, executor failure) and forgets it.
   void FailRequest(RequestId id, Status error);

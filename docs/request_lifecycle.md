@@ -32,7 +32,8 @@ sequenceDiagram
         S-->>H: kTerminal(kAborted)，跳过提交
     end
     S->>S: prompt_tokens+max_tokens ≤ model_max_len?<br/>否则 kContextLength → 400
-    S->>Q: engine->Submit(GenerateRequest{ids,sampling}, poster)<br/>= Push SubmitCommand (唤醒引擎线程)
+    S->>S: AllocateId，移动 prompt 和采样参数构造 Request
+    S->>Q: engine->Submit(std::move(request), poster)<br/>= Push SubmitCommand (唤醒引擎线程)
     Q-->>S: RequestStream (engine->Next() 的消费端)
     S-->>H: kStarted (id/model/created)
     alt stream=true
@@ -71,7 +72,7 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     A[WaitUntilReady 唤醒] --> B[DrainCommands 排空命令队列]
-    B --> B1[SubmitCommand → SubmitToScheduler<br/>构造Request + Scheduler.AddRequest<br/>+ OutputProcessor.Register]
+    B --> B1[SubmitCommand → SubmitToScheduler<br/>移动 Request 到 Scheduler.AddRequest<br/>+ OutputProcessor.Register]
     B --> B2[CancelCommand → AbortRequests]
     B --> B3[ResumeCommand → SetPaused false]
     B --> B4[StopCommand → 退出]
@@ -168,7 +169,10 @@ stateDiagram-v2
 
 跨线程的只有两类原语：`EngineCommandQueue::Push`（生产者 → 引擎）
 和 `EventStream::Push` + `TaskPoster`（生产者 → 消费者唤醒）。
-所有 Request 可变状态都在引擎线程上（P2-11）。
+会话在编码和长度校验后独占构造 Request，默认记录当前单调时钟时间。
+提交时移动所有权，调用方不再使用原对象及其 token 视图。引擎线程在移动前保存 ID，
+调度器接收成功才注册输出流。ID 保留到 PopFinished，覆盖等待、执行、抢占和待交付的终态。
+非初始状态或重复 ID 仅向本次提交流返回错误。重复流发出的取消也不会中断原请求。
 
 ## 7. Tensor Parallel 变体
 

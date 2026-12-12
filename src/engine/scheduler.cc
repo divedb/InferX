@@ -4,6 +4,8 @@
 #include <cassert>
 #include <utility>
 
+#include "absl/strings/str_cat.h"
+
 namespace inferx {
 
 Scheduler::Scheduler(SchedulerConfig config, std::vector<TokenId> eos_token_ids,
@@ -22,9 +24,20 @@ Scheduler::~Scheduler() {
 }
 
 Status Scheduler::AddRequest(Request request) {
+  const RequestId id = request.GetRequestId();
+  if (request.GetStatus() != RequestStatus::kWaiting || request.IsPaused() ||
+      request.NumPreemptions() != 0 || request.NumComputedTokens() != 0 ||
+      request.NumCachedTokens() != -1 || request.NumOutputTokens() != 0) {
+    return FailedPreconditionError("request ", id, " is not fresh");
+  }
   INFERX_RETURN_IF_ERROR(request.GetSamplingParams().Validate());
+  if (!active_ids_.insert(id).second) {
+    return absl::AlreadyExistsError(
+        absl::StrCat("request ", id, " is already active"));
+  }
   Status status = waiting_.Push(std::move(request));
   if (!status.ok()) {
+    active_ids_.erase(id);
     ++stats_.num_rejected;
   }
   return status;
@@ -326,6 +339,7 @@ std::optional<Request> Scheduler::PopFinished() {
   }
   Request request = std::move(finished_.front());
   finished_.pop_front();
+  active_ids_.erase(request.GetRequestId());
   return request;
 }
 

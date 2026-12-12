@@ -8,20 +8,14 @@
 
 #include "absl/synchronization/mutex.h"
 #include "inferx/core/status.h"
-#include "inferx/engine/inference_service.h"
+#include "inferx/engine/request.h"
 #include "inferx/engine/request_stream.h"
 
 namespace inferx {
 
-/// \brief One request entering the engine: the immutable client spec
-///        plus the producer side of its delivery stream.
-///
-/// EngineCore mints both on Submit (any thread); the engine thread
-/// later translates the spec into the scheduler's mutable Request —
-/// the only place that translation happens, on the engine thread
-/// (docs/design_review.md §5.2, fixes P2-11).
+/// A submit transfers exclusive ownership through the queue to the scheduler.
 struct SubmitCommand {
-  GenerateRequest request;
+  Request request;
   RequestStreamProducer producer;  ///< Copyable: shares the stream state.
 };
 
@@ -29,6 +23,9 @@ struct SubmitCommand {
 ///        the scheduler's AbortRequests).
 struct CancelCommand {
   RequestId id = 0;
+  // Stream cancellation must match the registered consumer. Explicit
+  // InferenceService::Cancel calls target the ID unconditionally.
+  bool from_stream = false;
 };
 
 /// \brief Resumes a backpressure-paused request: the consumer drained

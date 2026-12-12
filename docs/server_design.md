@@ -158,21 +158,14 @@ The engine owns its client API (public headers in
 stack sees only these. `request_stream.h` defines `StreamEvent` and
 aliases the generic delivery machinery — `EventStream`/
 `EventStreamProducer` in `inferx/core/event_stream.h` — into
-`RequestStream`; `inference_service.h` holds the interface plus the
-immutable `GenerateRequest` submission spec:
+`RequestStream`. The caller constructs a move-only `Request` after encoding
+and transfers ownership to `InferenceService::Submit`.
 
 ```cpp
-struct GenerateRequest {              // immutable submission spec
-  RequestId id;
-  std::vector<TokenId> prompt_tokens;
-  sampling::SamplingParams sampling;
-  double arrival_time;                // 0.0 = unset today
-};
-
 class InferenceService {              // the engine's client API
  public:
   virtual RequestId AllocateId() = 0;
-  virtual StatusOr<RequestStream> Submit(GenerateRequest request,
+  virtual StatusOr<RequestStream> Submit(Request request,
                                          TaskPoster poster) = 0;
   virtual void Cancel(RequestId id) = 0;
 };
@@ -189,12 +182,18 @@ class RequestStream {
 `src/engine/engine_core.cc`) is the in-process implementation: a
 background engine thread running the scheduler loop plus the
 submit/cancel surface above, plus owner-side lifecycle
-(`Create/SetFailureHook/RequestStop/WaitStopped`). It is the single
-translation point between `GenerateRequest` and the engine's internal
-mutable Request — no engine type escapes it. `src/server/` contains no
-engine adapter: its only engine-facing includes are the three public
-headers above.
+(`Create/SetFailureHook/RequestStop/WaitStopped`). The session assigns the ID with
+`AllocateId()` and moves the prompt and sampling parameters into `Request`.
+The constructor records the steady-clock time unless given a nonzero
+timestamp. The caller relinquishes all views on submission. The queue
+moves the same request into the scheduler on the engine thread.
 
+- The scheduler rejects non-initial state and reserves each accepted ID
+  through `PopFinished()`. Only successful admissions register a producer.
+  A rejection sends an error terminal to that submission alone.
+- A stream-originated cancel checks the registered consumer's cancellation
+  flag, so a rejected duplicate cannot abort an existing request.
+  Explicit cancellation by ID still targets the active request.
 - `Submit` pins the caller's event loop (the `TaskPoster`): every event
   delivery and `Next()` resumption happens there. The engine thread
   pushes events into a mutex-guarded queue and resumes the suspended
@@ -323,7 +322,8 @@ one session coroutine and returns the consumer-side stream:
 ```
 co_await EncodeAsync         (failure → kEncode)
 context-length check         (failure → kContextLength)
-id = engine->AllocateId(); Submit(GenerateRequest)
+id = engine->AllocateId()
+engine->Submit(Request{id, std::move(tokens), std::move(params)}, poster)
                              (failure → kEngine)
 push kStarted (request_id, created — handlers commit SSE headers)
 while (engine event = co_await RequestStream::Next())
@@ -491,7 +491,7 @@ src/server/
   tokenizer_pool.h / .cc         // encode pool + EncodeAwaitable + decode.
   request_stream.h               // StreamEvent + RequestStream +
                                   //   RequestStreamProducer.
-  inference_service.h            // boundary interface + GenerateRequest.
+  inference_service.h            // boundary interface accepting a move-only Request.
   engine_core.h / .cc            // InferenceService over the real engine.
   http/
     http_server.h / .cc          // pimpl frontend: transport + route
@@ -515,7 +515,7 @@ include/inferx/server/serve.h    // ServeConfig + RunServe declaration.
 ```
 http/ ──► TokenizerPool ──► Tokenizer (inferx::tokenizer)
    └───► InferenceService/EngineCore (inferx::engine client API)
-              └───► Request/Scheduler (engine internals, never escape)
+              └───► Scheduler (exclusive owner after admission)
 ```
 
 - `http/` is the only coro_http/yalantinglibs touchpoint (a PRIVATE
@@ -548,7 +548,7 @@ dependency-direction rules) is final.
 |---|---|
 | A | `HttpServer` takes `(ServerConfig, Router, ServerState&)` by constructor injection — single-phase init, no separate Mount step. |
 | B | Endpoint handlers are `HttpHandler` subclasses (`XxxHttpHandler`) keeping coro_http native types; no HttpContext abstraction (framework confinement via directory layout + pimpl instead). |
-| C/E | The serving boundary gets an `InferenceService` interface plus an immutable `GenerateRequest` value type; `inferx::Request` stays engine-internal (scheduler state machine, never seen by the server). |
+| C/E | The serving core constructs `inferx::Request` and moves it into `InferenceService::Submit`. Only the engine thread mutates it after submission. |
 | D | The composition root is `ServeApp` (`src/server/serve_app.{h,cc}`): `Create(ServeConfig) → StatusOr<unique_ptr<ServeApp>>`, `Run()`, `RequestShutdown()`. |
 | F | With no engine configured, completion/embedding routes are not registered (404). The interim 503 disappears in Step 3. |
 
@@ -583,18 +583,11 @@ class ServerState {
 
 // include/inferx/engine/inference_service.h — framework-free
 // (landed Step 3; relocated to the engine layer in Step 4.5)
-struct GenerateRequest {              // immutable submission spec
-  RequestId id;
-  std::vector<TokenId> prompt_tokens;
-  sampling::SamplingParams sampling;
-  double arrival_time = 0.0;
-};
-
 class InferenceService {
  public:
   virtual ~InferenceService() = default;
   virtual RequestId AllocateId() = 0;
-  virtual StatusOr<RequestStream> Submit(GenerateRequest request,
+  virtual StatusOr<RequestStream> Submit(Request request,
                                          TaskPoster poster) = 0;
   virtual void Cancel(RequestId id) = 0;    // idempotent
   // Engine stats/health surface lands with the engine integration
@@ -734,10 +727,9 @@ is unchanged unless stated, and this document is updated with it.
 - [x] **Step 3** — `InferenceService` + `GenerateRequest` landed
   (`inference_service.h`); `RequestStream`/`StreamEvent` extracted to
   `request_stream.h` with a producer-side `RequestStreamProducer` (test
-  fakes can drive streams); `EngineCore` implements the interface
-  (`engine_core.h` no longer includes any engine header beyond the
-  request vocabulary; the GenerateRequest→Request translation lives in
-  `engine_core.cc`); completion/embedding routes register only when a
+  fakes can drive streams). The subsequent [engine refactor](engine_refactor_plan.md)
+  replaced the original submission type with move-only `Request`.
+  Completion/embedding routes register only when a
   service exists (503 → 404); `FakeInferenceService`-backed e2e tests
   cover buffered/streaming completions and chat without a GPU. Also
   fixed a latent streaming bug the new tests exposed: the SSE response

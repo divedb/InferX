@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "inferx/config/scheduler_config.h"
+#include "absl/container/flat_hash_set.h"
 #include "inferx/config/scheduler_config.h"
 #include "inferx/engine/request.h"
 #include "inferx/engine/request_queue.h"
@@ -75,8 +75,9 @@ class Scheduler {
 
   /// \brief Admits a request to the waiting queue.
   ///
-  /// \param request The request to schedule eventually.
-  /// \return        OK, or ResourceExhausted when the queue is full.
+  /// The caller transfers a fresh waiting request. Its ID remains reserved
+  /// until PopFinished, including during preemption and pending delivery.
+  /// Invalid state, duplicate ID and queue overflow leave the original intact.
   Status AddRequest(Request request);
 
   /// \brief Computes the next step's plan against the token budget.
@@ -141,6 +142,8 @@ class Scheduler {
   attn::AttentionRuntime* attention_;
   std::vector<TokenId> eos_token_ids_;
 
+  // Covers waiting, running and finished requests awaiting delivery.
+  absl::flat_hash_set<RequestId> active_ids_;
   RequestQueue waiting_;
   /// Running requests in admission order.
   std::vector<Request> running_;

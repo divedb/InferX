@@ -6,6 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -25,13 +27,42 @@ RequestStreamProducer MakeProducer() {
   return RequestStreamProducer{InlinePoster()};
 }
 
+TEST(EngineCommandQueueTest, SubmitMovesPromptAndPreservesMetadata) {
+  static_assert(!std::is_copy_constructible_v<EngineCommand>);
+  static_assert(std::is_move_constructible_v<EngineCommand>);
+  EngineCommandQueue queue(1);
+  std::vector<TokenId> prompt{11, 22, 33};
+  const auto* storage = prompt.data();
+  sampling::SamplingParams params;
+  params.temperature = 0.25f;
+  params.max_tokens = 17;
+  Request request{42, std::move(prompt), std::move(params), 12.5};
+  request.SetCacheSalt("tenant");
+  ASSERT_TRUE(queue.Push(SubmitCommand{std::move(request), MakeProducer()}).ok());
+
+  int drained = 0;
+  queue.DrainTo([&](EngineCommand& command) {
+    auto* submit = std::get_if<SubmitCommand>(&command);
+    ASSERT_NE(submit, nullptr);
+    const auto& queued = submit->request;
+    EXPECT_EQ(queued.GetRequestId(), 42u);
+    EXPECT_EQ(queued.Prompt().data(), storage);
+    EXPECT_EQ(queued.NumPromptTokens(), 3);
+    EXPECT_EQ(queued.Prompt()[1], 22);
+    EXPECT_EQ(queued.MaxNewTokens(), 17);
+    EXPECT_FLOAT_EQ(queued.GetSamplingParams().temperature, 0.25f);
+    EXPECT_DOUBLE_EQ(queued.ArrivalTime(), 12.5);
+    EXPECT_EQ(queued.CacheSalt(), "tenant");
+    ++drained;
+  });
+  EXPECT_EQ(drained, 1);
+}
+
 TEST(EngineCommandQueueTest, DrainsInFifoOrder) {
   EngineCommandQueue queue(/*limit=*/4);
-  ASSERT_TRUE(queue.Push(SubmitCommand{GenerateRequest{.id = 1}, MakeProducer()})
-                  .ok());
+  ASSERT_TRUE(queue.Push(SubmitCommand{Request{1, {1}}, MakeProducer()}).ok());
   ASSERT_TRUE(queue.Push(CancelCommand{.id = 1}).ok());
-  ASSERT_TRUE(queue.Push(SubmitCommand{GenerateRequest{.id = 2}, MakeProducer()})
-                  .ok());
+  ASSERT_TRUE(queue.Push(SubmitCommand{Request{2, {1}}, MakeProducer()}).ok());
 
   std::vector<std::uint64_t> kinds;  // 0=submit, 1=cancel, 2=stop
   queue.DrainTo([&](EngineCommand& command) {
@@ -48,20 +79,17 @@ TEST(EngineCommandQueueTest, DrainsInFifoOrder) {
 
 TEST(EngineCommandQueueTest, SubmitBoundRejectsWithResourceExhausted) {
   EngineCommandQueue queue(/*limit=*/2);
-  EXPECT_TRUE(queue.Push(SubmitCommand{GenerateRequest{.id = 1}, MakeProducer()})
-                  .ok());
-  EXPECT_TRUE(queue.Push(SubmitCommand{GenerateRequest{.id = 2}, MakeProducer()})
-                  .ok());
+  EXPECT_TRUE(queue.Push(SubmitCommand{Request{1, {1}}, MakeProducer()}).ok());
+  EXPECT_TRUE(queue.Push(SubmitCommand{Request{2, {1}}, MakeProducer()}).ok());
   const Status full =
-      queue.Push(SubmitCommand{GenerateRequest{.id = 3}, MakeProducer()});
+      queue.Push(SubmitCommand{Request{3, {1}}, MakeProducer()});
   ASSERT_FALSE(full.ok());
   EXPECT_EQ(full.code(), absl::StatusCode::kResourceExhausted);
 }
 
 TEST(EngineCommandQueueTest, ControlCommandsBypassTheLimit) {
   EngineCommandQueue queue(/*limit=*/1);
-  ASSERT_TRUE(queue.Push(SubmitCommand{GenerateRequest{.id = 1}, MakeProducer()})
-                  .ok());
+  ASSERT_TRUE(queue.Push(SubmitCommand{Request{1, {1}}, MakeProducer()}).ok());
   // The submit bound is exhausted, but cancel and stop still pass.
   EXPECT_TRUE(queue.Push(CancelCommand{.id = 1}).ok());
   queue.RequestStop();
@@ -72,7 +100,7 @@ TEST(EngineCommandQueueTest, PushFailsAfterRequestStop) {
   EngineCommandQueue queue(/*limit=*/4);
   queue.RequestStop();
   const Status rejected =
-      queue.Push(SubmitCommand{GenerateRequest{.id = 1}, MakeProducer()});
+      queue.Push(SubmitCommand{Request{1, {1}}, MakeProducer()});
   ASSERT_FALSE(rejected.ok());
   EXPECT_EQ(rejected.code(), absl::StatusCode::kFailedPrecondition);
   // Control commands are rejected too: the queue is dead, and a
@@ -105,7 +133,7 @@ TEST(EngineCommandQueueTest, WaitBlocksUntilPush) {
   std::this_thread::sleep_for(std::chrono::milliseconds(10));
   EXPECT_FALSE(woke.load());
   ASSERT_TRUE(
-      queue.Push(SubmitCommand{GenerateRequest{.id = 1}, MakeProducer()}).ok());
+      queue.Push(SubmitCommand{Request{1, {1}}, MakeProducer()}).ok());
   waiter.join();
   EXPECT_TRUE(woke.load());
 }

@@ -141,9 +141,9 @@ class PausedEngine final : public InferenceService {
  public:
   RequestId AllocateId() override { return 1; }
 
-  StatusOr<RequestStream> Submit(GenerateRequest request,
+  StatusOr<RequestStream> Submit(Request request,
                                  TaskPoster poster) override {
-    submitted = request.id;
+    submitted = request.GetRequestId();
     if (on_submit) on_submit();
     producer = RequestStreamProducer(std::move(poster));
     producer.SetAbortHook([flag = cancelled] { *flag = true; });

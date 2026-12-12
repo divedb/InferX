@@ -137,10 +137,9 @@ class EngineLoopTest : public ::testing::Test {
   /// Pushes a submit command and returns the consumer stream.
   RequestStream Submit(RequestId id, std::vector<TokenId> prompt,
                        std::uint32_t max_tokens, TaskPoster poster) {
-    GenerateRequest request;
-    request.id = id;
-    request.prompt_tokens = std::move(prompt);
-    request.sampling.max_tokens = max_tokens;
+    sampling::SamplingParams params;
+    params.max_tokens = max_tokens;
+    Request request{id, std::move(prompt), std::move(params)};
     return loop_->Submit(std::move(request), std::move(poster)).value();
   }
 
@@ -366,6 +365,46 @@ TEST_F(EngineLoopTest, EmptyStepStillDeliversFinish) {
   EXPECT_FALSE(Take(stream).has_value());
 }
 
+TEST_F(EngineLoopTest, CancelledDuplicateCannotAbortOriginalStream) {
+  auto original = Submit(7, {1, 2}, 2, InlinePoster());
+  ASSERT_TRUE(loop_->StepOnce().ok());
+  auto duplicate = Submit(7, {3}, 8, InlinePoster());
+  duplicate.Cancel();  // The rejection and this cancel drain together.
+  ASSERT_TRUE(loop_->StepOnce().ok());
+
+  auto rejected = Take(duplicate);
+  ASSERT_TRUE(rejected);
+  EXPECT_TRUE(rejected->terminal);
+  EXPECT_EQ(rejected->reason, FinishReason::kError);
+  EXPECT_EQ(rejected->error.code(), absl::StatusCode::kAlreadyExists);
+  EXPECT_FALSE(Take(duplicate));
+
+  for (int i = 0; i < 2; ++i) {
+    auto token = Take(original);
+    ASSERT_TRUE(token);
+    EXPECT_EQ(token->tokens, std::vector<TokenId>{kToken});
+  }
+  auto terminal = Take(original);
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->reason, FinishReason::kLengthCapped);
+  EXPECT_EQ(terminal->num_prompt_tokens, 2);
+  EXPECT_EQ(loop_->outputs().NumLive(), 0u);
+}
+
+TEST_F(EngineLoopTest, InvalidStateRejectedWithoutRegisteringProducer) {
+  Request request{4, {1, 2}};
+  ASSERT_TRUE(request.MarkRunning().ok());
+  auto stream = loop_->Submit(std::move(request), InlinePoster());
+  ASSERT_TRUE(stream.ok());
+  ASSERT_TRUE(loop_->StepOnce().ok());
+  auto terminal = Take(*stream);
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->reason, FinishReason::kError);
+  EXPECT_EQ(terminal->error.code(), absl::StatusCode::kFailedPrecondition);
+  EXPECT_FALSE(loop_->scheduler().HasRequests());
+  EXPECT_EQ(loop_->outputs().NumLive(), 0u);
+}
+
 TEST_F(EngineLoopTest, AdmissionFailureDeliversErrorTerminal) {
   // The command queue empties at every drain, so a submit pushed
   // after a drain always enters the queue; the scheduler's waiting
@@ -413,7 +452,7 @@ TEST_F(EngineLoopTest, CommandQueueFullRejectsSubmit) {
 
   RequestStream first = Submit(1, {1}, /*max_tokens=*/1, InlinePoster());
   // Reusing the ID here catches accidental aborts from a rejected stream.
-  auto overflow = loop_->Submit(GenerateRequest{.id = 1, .prompt_tokens = {2}},
+  auto overflow = loop_->Submit(Request{1, {2}},
                                 InlinePoster());
   ASSERT_FALSE(overflow.ok());
   EXPECT_EQ(overflow.status().code(), absl::StatusCode::kResourceExhausted);
@@ -438,7 +477,7 @@ TEST_F(EngineLoopTest, StopFailsPendingAndLiveStreams) {
   // Later submits are rejected outright — draining the stop stopped
   // the queue itself.
   const Status rejected =
-      loop_->queue().Push(SubmitCommand{GenerateRequest{.id = 2}, RequestStreamProducer{InlinePoster()}});
+      loop_->queue().Push(SubmitCommand{Request{2, {1}}, RequestStreamProducer{InlinePoster()}});
   EXPECT_EQ(rejected.code(), absl::StatusCode::kFailedPrecondition);
 
   // The live stream gets a shutdown terminal (exit cleanup happens in
@@ -604,7 +643,7 @@ TEST_F(EngineLoopTest, RunFiresFailureHookAndFailsAllOnFatalError) {
   EXPECT_EQ(terminal->error.message(), "injected executor failure");
   // The queue rejects submits after a fatal exit.
   const Status rejected =
-      loop_->queue().Push(SubmitCommand{GenerateRequest{.id = 9}, RequestStreamProducer{InlinePoster()}});
+      loop_->queue().Push(SubmitCommand{Request{9, {1}}, RequestStreamProducer{InlinePoster()}});
   EXPECT_EQ(rejected.code(), absl::StatusCode::kFailedPrecondition);
 }
 

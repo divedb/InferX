@@ -17,7 +17,8 @@
 
 namespace inferx {
 
-/// \brief A single generation request and its mutable per-request state.///        The request vocabulary (RequestId, RequestStatus, FinishReason,
+/// \brief A single generation request and its mutable per-request state.
+///        The request vocabulary (RequestId, RequestStatus, FinishReason,
 ///        StopReason) lives in request_types.h, shared with the serving
 ///        boundary.
 ///
@@ -27,8 +28,9 @@ namespace inferx {
 /// hashing and speculative verification a single sequence to work on, while
 /// prompt() / output() expose cheap zero-copy views.
 ///
-/// Threading: a Request is not thread-safe. It is owned and mutated by the
-/// engine/scheduler thread only.
+/// Threading: the caller constructs and configures a Request exclusively.
+/// Submit transfers ownership by move. Only the engine thread may mutate
+/// it afterwards. Do not retain spans into a submitted request.
 class Request {
  public:
   /// \brief Creates a request in the kWaiting state.
@@ -39,13 +41,9 @@ class Request {
   ///                     single source of truth for the generation bound.
   /// \param arrival_time Monotonic arrival timestamp in seconds, used for
   ///                     FCFS ordering, latency metrics and timeouts.
+  ///                     Zero records the construction time.
   Request(RequestId id, std::vector<TokenId> prompt, sampling::SamplingParams params = {},
-          double arrival_time = 0.0)
-      : id_(id),
-        all_token_ids_(std::move(prompt)),
-        num_prompt_tokens_(static_cast<int>(all_token_ids_.size())),
-        sampling_params_(std::move(params)),
-        arrival_time_(arrival_time) {}
+          double arrival_time = 0.0);
 
   Request(const Request&) = delete;
   Request& operator=(const Request&) = delete;
@@ -71,8 +69,7 @@ class Request {
 
   /// \brief Monotonic arrival time in seconds.
   ///
-  /// Intended for FCFS tie-breaks, latency metrics, and timeouts. Callers
-  /// that omit it get 0.0; equal timestamps fall back to queue order.
+  /// Defaults to the steady clock at construction, before enqueueing.
   ///
   /// \return The arrival time in seconds.
   double ArrivalTime() const noexcept { return arrival_time_; }

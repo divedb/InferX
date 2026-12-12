@@ -23,15 +23,6 @@ namespace inferx {
 ///        the submit/cancel surface the HTTP layer talks to
 ///        (docs/design_review.md §5.2).
 ///
-/// This is the process boundary candidate: the
-/// InferenceService/RequestStream API is complete enough that the
-/// engine could live behind an IPC/RPC implementation without touching
-/// the HTTP layer. EngineCore is the single translation point between
-/// a client's GenerateRequest and the engine's internal (mutable,
-/// scheduler-owned) Request — the translation itself happens on the
-/// engine thread, inside EngineLoop::SubmitToScheduler; no engine type
-/// escapes this class.
-///
 /// Create builds the model runner (model load, KV pool, warm-up) and
 /// starts the engine thread; RequestStop/WaitStopped stop and join it
 /// (the destructor does too, so a forgotten stop cannot leak the
@@ -64,9 +55,8 @@ class EngineCore : public InferenceService {
   /// \brief Mints request ids (thread-safe; monotonic from 1).
   RequestId AllocateId() override;
 
-  /// \brief Submits a request: translates GenerateRequest into the
-  ///        engine-side Request and hands it to the engine thread.
-  StatusOr<RequestStream> Submit(GenerateRequest request, TaskPoster poster) override;
+  /// \brief Transfers a fresh request to the engine thread.
+  StatusOr<RequestStream> Submit(Request request, TaskPoster poster) override;
 
   /// \brief Cancels a request (idempotent; unknown ids ignored).
   void Cancel(RequestId id) override;

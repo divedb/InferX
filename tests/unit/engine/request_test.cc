@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <utility>
 #include <vector>
 
@@ -21,7 +22,10 @@ std::vector<TokenId> Prompt(int count) {
 }
 
 TEST(RequestTest, ConstructionStartsWaitingWithPromptOnly) {
+  using Seconds = std::chrono::duration<double>;
+  const auto before = std::chrono::steady_clock::now();
   Request request(7, Prompt(3));
+  const auto after = std::chrono::steady_clock::now();
   EXPECT_EQ(request.GetRequestId(), 7u);
   EXPECT_EQ(request.GetStatus(), RequestStatus::kWaiting);
   EXPECT_FALSE(request.IsFinished());
@@ -33,7 +37,8 @@ TEST(RequestTest, ConstructionStartsWaitingWithPromptOnly) {
   EXPECT_EQ(request.NumCachedTokens(), -1);  // Not scheduled yet.
   EXPECT_EQ(request.NumPreemptions(), 0);
   EXPECT_TRUE(request.CacheSalt().empty());
-  EXPECT_DOUBLE_EQ(request.ArrivalTime(), 0.0);
+  EXPECT_GE(request.ArrivalTime(), Seconds(before.time_since_epoch()).count());
+  EXPECT_LE(request.ArrivalTime(), Seconds(after.time_since_epoch()).count());
   EXPECT_EQ(request.Prompt(), absl::MakeConstSpan(Prompt(3)));
 }
 
