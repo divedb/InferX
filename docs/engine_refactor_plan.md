@@ -1,6 +1,6 @@
 # InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
 
-Step 0–7 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 8–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+Step 0–8 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 9–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
 
 ## 目标与边界
 
@@ -175,13 +175,20 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 
 ### Step 8 · 切换 HTTP 装配并验证退出顺序
 
-- [ ] 修改 serve_app.{h,cc}、http/routes.{h,cc} 和各 handler。ServeApp 持有 Engine、ServerState、HttpServer。HandlerDeps 借用 Engine 与 ServerState，保留模型名和协议默认参数。
-- [ ] 文本、聊天和 embedding 调用 Engine。tokenize、detokenize 和词表查询改用 Step 5 的入口。无推理能力时三个推理路由继续返回 404，其余路由仍可用。
-- [ ] 检查 SSE 首帧、缓冲 JSON、断连取消、认证和健康检查。HTTP 层只处理协议校验、响应和准入，不直接创建 Request 或访问 EngineCore。
-- [ ] 沿用故障通知。引擎线程只发起非阻塞排空信号，禁止在故障回调内等待自身退出。正常停机先拒绝新请求，排空会话，超时则取消剩余请求；确认回调完成后关闭事件循环，再停止并 join 引擎线程，最后释放 tokenizer。故障时先让所有待处理流得到错误终态，再等待排空。
-- [ ] 覆盖 Run 失败、初始化中途失败、并发 RequestShutdown、阻塞编码和慢客户端。清除失败回调后才销毁其借用的对象。
+- [x] 修改 serve_app.{h,cc}、http/routes.{h,cc} 和各 handler。ServeApp 持有 Engine、ServerState、HttpServer。HandlerDeps 借用 Engine 与 ServerState，保留模型名和协议默认参数。
+- [x] 文本、聊天和 embedding 调用 Engine。tokenize、detokenize 和词表查询改用 Step 5 的入口。无推理能力时三个推理路由继续返回 404，其余路由仍可用。
+- [x] 检查 SSE 首帧、缓冲 JSON、断连取消、认证和健康检查。HTTP 层只处理协议校验、响应和准入，不直接创建 Request 或访问 EngineCore。
+- [x] 沿用故障通知。引擎线程只发起非阻塞排空信号，禁止在故障回调内等待自身退出。正常停机先拒绝新请求，排空会话，超时则取消剩余请求；确认回调完成后关闭事件循环，再停止并 join 引擎线程，最后释放 tokenizer。故障时先让所有待处理流得到错误终态，再等待排空。
+- [x] 覆盖 Run 失败、初始化中途失败、并发 RequestShutdown、阻塞编码和慢客户端。清除失败回调后才销毁其借用的对象。
 
 **验收**：http_server_test 与 serve_app_test 通过。连续多次启动、请求、断连、关闭无挂起，无回调访问已析构对象。
+
+**验证记录**（2026-12-12）
+
+- ServeApp 的测试入口直接接收 Engine。src/server 不再接触 EngineCore 或 TokenizerPool。文本、聊天、embedding 和分词接口通过 Engine 工作，分词与解码都参与排空。
+- Run 线程统一管理监听和关停。超过 drain_timeout 后，取消剩余会话并在连接所属线程关闭 SSE 连接。等待已接收的回调完成后再关闭 IO 池、停止引擎并清除故障回调。同步编码无法强制中断，总退出时间可能超过宽限期。
+- Release 构建及 21 项回归测试通过。覆盖端口占用、装配失败、真实分词池启动后后端初始化失败、启动前关停、并发关停与同端口重启、阻塞编码、embedding 取消和慢速 SSE 写入。engine_loop_test 连续通过 10 次，故障回调触发时已无活跃输出流。
+- Qwen3-0.6B 实测 5 次生成各完成 64 tokens，断连后 50 ms 采样时引擎活跃数和 HTTP 在途数均为 0，SIGTERM 触发排空并退出。
 
 ### Step 9 · 删除旧抽象和临时适配
 

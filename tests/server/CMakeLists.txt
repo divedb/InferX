@@ -31,3 +31,7 @@ inferx_add_test(
   DEPS inferx::server inferx::yalantinglibs
   LABELS unit
 )
+if(INFERX_ENABLE_TOKENIZERS)
+  target_compile_definitions(inferx_serve_app_test PRIVATE
+    INFERX_TEST_TOKENIZER_DIR="${PROJECT_SOURCE_DIR}/tests/testdata/tiny_tokenizer")
+endif()

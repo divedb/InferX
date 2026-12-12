@@ -144,7 +144,7 @@ drain hook 在消费者线程触发，所以 resume 必须走命令队列回到�
 | 上下文超长 | prompt+max_tokens > model_max_len | kTerminal(kContextLength) → 400 |
 | 提交失败 | 命令队列满 / 引擎停机 | kTerminal(kEngine) → 资源耗尽 429，不可用 503 |
 | 客户端断连 | write_chunked 返回 false | `stream.Cancel()` → abort hook →<br/>`RequestStream::Cancel()` → CancelCommand →<br/>Scheduler.AbortRequests → kAborted terminal |
-| 引擎内部错 | ExecuteModel/UpdateFromOutput 失败 | fatal → FireFailure + 所有存活流 DeliverError |
+| 引擎内部错 | ExecuteModel/UpdateFromOutput 失败 | 关闭提交队列 → 给排队和活跃流发送错误终态 → FireFailure |
 | stream 提前终结 | prologue 阶段 terminal | 头未提交 → 干净 HTTP 错误码（非 SSE） |
 
 会话流在锁内记录取消。编码返回时若已取消，直接结束，不分配请求 ID。
@@ -152,7 +152,12 @@ drain hook 在消费者线程触发，所以 resume 必须走命令队列回到�
 取消和背压恢复回调均通过弱引用访问命令队列。取消时若已排入终态，保留原终态。
 HTTP 层通过流式写失败检测断连，编码期间的主动取消需要调用方取消或释放流。
 响应头或增量写入失败时，handler 取消会话并停止写入，继续读取到流结束才释放 Guard。
-分词请求也由 Guard 跟踪，排空期间拒绝新请求，正常运行时不检查推理并发上限。
+分词和解码请求也由 Guard 跟踪，排空期间拒绝新请求，正常运行时不检查推理并发上限。
+
+停机时，Run 线程等待 Guard 全部释放。超过 drain_timeout 后，仍在处理的生成和
+embedding 会话收到取消信号，SSE 连接在自己的 IO 线程关闭，以解除慢客户端造成的写阻塞。
+已开始的同步编码需要先返回，回调恢复协程后才能释放 Guard。最后一个 Guard 释放后，
+前端停止 IO 线程，ServeApp 再停止引擎并清除故障回调。
 
 ## 5. Request 状态（调度器视角）
 

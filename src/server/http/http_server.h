@@ -33,7 +33,7 @@ namespace inferx::server::http {
 /// The constructor wires transport configuration and registers the
 /// Router's route table (bearer auth on entries that ask for it).
 /// Run() installs the SIGTERM/SIGINT handlers (both trigger a graceful
-/// drain) and blocks in the coro_http server's accept loop.
+/// drain) and waits for shutdown or a transport error.
 /// Shutdown() is the external drain trigger (engine failure hook,
 /// admin endpoint).
 ///
@@ -62,7 +62,7 @@ class HttpServer {
 
   /// \brief Installs the signal handlers and serves until shutdown.
   ///
-  /// Blocks in the coro_http accept loop until a graceful drain
+  /// Blocks until a graceful drain
   /// finishes, triggered by SIGINT/SIGTERM, Shutdown(), or the engine
   /// failure hook. The configuration is assumed valid (validated by
   /// the CLI/config layer before construction; see the constructor).
@@ -73,12 +73,9 @@ class HttpServer {
 
   /// \brief Requests a graceful shutdown of the frontend.
   ///
-  /// Rejects new work, waits (up to drain_timeout) for in-flight
-  /// requests, then quits the accept loop so Run() returns. Safe from
-  /// any thread; idempotent.
-  ///
-  /// \return None — the drain runs on its own thread; Run() returns
-  ///         once the server has stopped.
+  /// Rejects new work and wakes Run without waiting. Run allows a grace
+  /// period, cancels remaining sessions and waits for their callbacks
+  /// before stopping the IO pool. Safe from any thread and idempotent.
   void Shutdown();
 
  private:

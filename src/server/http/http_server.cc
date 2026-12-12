@@ -1,13 +1,11 @@
 #include "http/http_server.h"
 
-#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -106,54 +104,35 @@ class HttpServer::Impl {
     RegisterRoutes();
   }
 
-  ~Impl() {
-    if (shutdown_thread_.joinable()) shutdown_thread_.join();
-  }
-
   Status Run() {
-    // Signal watcher: asio signal_set on a dedicated io_context/thread;
-    // both SIGINT and SIGTERM trigger a graceful drain. Locals on
-    // purpose — self-contained lifetime covering exactly the serving
-    // window, and asio's signal registration happens only while
-    // serving (a pre-Run SIGINT keeps its default disposition).
-    asio::io_context signal_ctx;
-    asio::signal_set signals(signal_ctx, SIGINT, SIGTERM);
-    signals.async_wait(
-        [impl = this](const std::error_code&, int) { impl->Shutdown(); });
-    std::thread signal_thread([&signal_ctx] { signal_ctx.run(); });
+    // Only Run owns transport startup and teardown. A signal, a failed
+    // listen/accept or an external Shutdown can all wake this thread.
+    asio::signal_set signals(shutdown_ctx_, SIGINT, SIGTERM);
+    signals.async_wait([this](const std::error_code& ec, int) {
+      if (!ec) Shutdown();
+    });
+    if (shutdown_ctx_.stopped()) return OkStatus();
+    auto accept = server_.async_start().thenValue([this](std::error_code ec) {
+      Shutdown();
+      return ec;
+    });
+    shutdown_ctx_.run();
 
-    const std::error_code ec = server_.sync_start();  // Blocks until stop().
-
-    signal_ctx.stop();
-    signal_thread.join();
-    if (shutdown_thread_.joinable()) shutdown_thread_.join();
-    // A normal stop surfaces as operation_aborted on the accept loop —
-    // only anything else is a failure.
+    INFERX_LOG(INFO) << "shutdown: draining " << state_.inflight()
+                     << " in-flight requests";
+    state_.WaitForDrain(config_.drain_timeout);
+    server_.stop();
+    accept.wait();
+    const auto ec = accept.value();
     if (ec && ec != asio::error::operation_aborted) {
       return absl::UnknownError("coro_http_server: " + ec.message());
     }
     return OkStatus();
   }
 
-  /// Thread-safe, idempotent: reject new work, wait (up to
-  /// drain_timeout) for in-flight coroutines, then stop the server (the
-  /// stop closes remaining connections and joins the IO pool — safe only
-  /// after the drain, hence the ordering).
   void Shutdown() {
-    bool expected = false;
-    if (!shutdown_started_.compare_exchange_strong(expected, true)) return;
     state_.BeginDrain();
-    INFERX_LOG(INFO) << "shutdown: draining " << state_.inflight()
-                     << " in-flight requests";
-    shutdown_thread_ = std::thread([this] {
-      const auto deadline =
-          std::chrono::steady_clock::now() + config_.drain_timeout;
-      while (state_.inflight() > 0 &&
-             std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-      }
-      server_.stop();
-    });
+    shutdown_ctx_.stop();
   }
 
  private:
@@ -231,8 +210,7 @@ class HttpServer::Impl {
   Router router_;
   ServerState& state_;
   cin::coro_http_server server_;
-  std::atomic<bool> shutdown_started_{false};
-  std::thread shutdown_thread_;
+  asio::io_context shutdown_ctx_;
 };
 
 HttpServer::HttpServer(ServerConfig config, Router router, ServerState& state)

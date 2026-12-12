@@ -39,6 +39,8 @@ async_simple::coro::Lazy<void> EmbeddingHttpHandler::Handle(
   TaskPoster poster = MakeTaskPoster(request.get_conn());
   EmbeddingStream stream = engine_.Embed(std::move(embedding), poster);
 
+  std::stop_callback cancel(state_.cancellation(), [&stream] { stream.Cancel(); });
+
   // The session's single event: the vector, or the mapped failure.
   auto event = co_await stream.Next();
   if (!event || event->failure != SessionFailurePhase::kNone) {

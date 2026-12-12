@@ -5,8 +5,12 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
+
+#include "asio.hpp"
 
 #include "fake_tokenizer.h"
+#include "inferx/engine/engine.h"
 #include "inferx/engine/engine_core.h"
 #include "server/serve_app.h"
 #include "inferx/tokenizer/tokenizer_pool.h"
@@ -40,6 +44,10 @@ std::unique_ptr<TokenizerPool> FakePool() {
   return std::move(*pool);
 }
 
+std::unique_ptr<Engine> FakeEngine(std::unique_ptr<EngineCore> core = nullptr) {
+  return Engine::CreateForTest(FakePool(), std::move(core)).value();
+}
+
 void WaitReady(const std::string& base) {
   const auto deadline = std::chrono::steady_clock::now() + 5s;
   while (std::chrono::steady_clock::now() < deadline) {
@@ -50,11 +58,77 @@ void WaitReady(const std::string& base) {
   FAIL() << "server did not become ready";
 }
 
+TEST(ServeAppTest, FailedAssemblyReleasesInjectedComponents) {
+  auto tokenizer = std::make_shared<FakeTokenizer>();
+  std::weak_ptr<Tokenizer> lifetime = tokenizer;
+  auto pool = TokenizerPool::CreateForTest({std::move(tokenizer)}, 8);
+  ASSERT_TRUE(pool.ok());
+  auto engine = Engine::CreateForTest(std::move(*pool), EngineCore::CreateForTest());
+  ASSERT_TRUE(engine.ok());
+  auto config = TestConfig(kPort);
+  config.server.io_threads = 0;
+  auto app = ServeApp::CreateForTest(config, std::move(*engine));
+  EXPECT_FALSE(app.ok());
+  EXPECT_TRUE(lifetime.expired());
+}
+
+#ifdef INFERX_TEST_TOKENIZER_DIR
+TEST(ServeAppTest, BackendFailureUnwindsRealTokenizerWorkers) {
+  auto config = TestConfig(kPort);
+  config.model.tokenizer_dir = INFERX_TEST_TOKENIZER_DIR;
+  config.model.device.device = "cpu";
+  config.parallel.tensor_parallel_size = 2;
+  config.server.tokenizer_workers = 2;
+  auto app = ServeApp::Create(config);
+  ASSERT_FALSE(app.ok());
+  EXPECT_EQ(app.status().message(), "multi-GPU tensor parallelism requires CUDA");
+}
+#endif
+
+TEST(ServeAppTest, ListenFailureStopsWorkersAndReturnsError) {
+  asio::io_context context;
+  asio::ip::tcp::acceptor occupied(
+      context, {asio::ip::address_v4::loopback(), 0});
+  auto pool = FakePool();
+  auto* workers = pool.get();
+  auto engine = Engine::CreateForTest(std::move(pool), EngineCore::CreateForTest());
+  ASSERT_TRUE(engine.ok());
+  auto app = ServeApp::CreateForTest(TestConfig(occupied.local_endpoint().port()),
+                                     std::move(*engine));
+  ASSERT_TRUE(app.ok());
+  EXPECT_FALSE((*app)->Run().ok());
+  EXPECT_EQ(workers->Submit({}).code(), absl::StatusCode::kFailedPrecondition);
+  (*app)->RequestShutdown();
+}
+
+TEST(ServeAppTest, ShutdownBeforeRunDoesNotStartListening) {
+  auto app = ServeApp::CreateForTest(TestConfig(kPort), FakeEngine());
+  ASSERT_TRUE(app.ok());
+  (*app)->RequestShutdown();
+  EXPECT_TRUE((*app)->Run().ok());
+}
+
+TEST(ServeAppTest, ConcurrentShutdownAllowsRestartOnSamePort) {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    auto app = ServeApp::CreateForTest(TestConfig(kPort), FakeEngine());
+    ASSERT_TRUE(app.ok());
+    Status status;
+    std::thread run([&] { status = (*app)->Run(); });
+    WaitReady("http://127.0.0.1:" + std::to_string(kPort));
+    std::vector<std::thread> callers;
+    for (int i = 0; i < 8; ++i) {
+      callers.emplace_back([&] { (*app)->RequestShutdown(); });
+    }
+    for (auto& caller : callers) caller.join();
+    run.join();
+    EXPECT_TRUE(status.ok()) << status;
+  }
+}
+
 TEST(ServeAppTest, ServesWithoutEngineAndStopsGracefully) {
   const std::string base = "http://127.0.0.1:" +
                            std::to_string(static_cast<int>(kPort));
-  auto app = ServeApp::CreateForTest(TestConfig(kPort), FakePool(),
-                                          /*engine=*/nullptr);
+  auto app = ServeApp::CreateForTest(TestConfig(kPort), FakeEngine());
   ASSERT_TRUE(app.ok()) << app.status();
 
   Status run_status = OkStatus();
@@ -84,8 +158,8 @@ TEST(ServeAppTest, EngineFailureHookDrainsTheFrontend) {
                            std::to_string(static_cast<int>(kPort + 1));
   auto engine = EngineCore::CreateForTest();
   EngineCore* engine_raw = engine.get();  // The app owns the engine.
-  auto app = ServeApp::CreateForTest(TestConfig(kPort + 1), FakePool(),
-                                          std::move(engine));
+  auto app = ServeApp::CreateForTest(TestConfig(kPort + 1),
+                                     FakeEngine(std::move(engine)));
   ASSERT_TRUE(app.ok()) << app.status();
 
   Status run_status = OkStatus();

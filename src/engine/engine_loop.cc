@@ -67,13 +67,13 @@ void EngineLoop::Run() {
   queue_->RequestStop();
   const Status exit_status =
       fatal.ok() ? FailedPreconditionError("engine is shutting down") : fatal;
-  if (!fatal.ok()) FireFailure(fatal);
   queue_->DrainTo([&](EngineCommand& command) {
     if (auto* submit = std::get_if<SubmitCommand>(&command)) {
       OutputProcessor::DeliverError(submit->producer, exit_status);
     }
   });
   outputs_.FailAll(exit_status);
+  if (!fatal.ok()) FireFailure(fatal);
 }
 
 Status EngineLoop::StepOnce() {

@@ -38,6 +38,10 @@ async_simple::coro::Lazy<void> TokenizeHttpHandler::Handle(
   job.encode_options.add_special_tokens = rpc->add_special_tokens;
   TaskPoster poster = MakeTaskPoster(request.get_conn());
   auto tokens = co_await engine_->EncodeAsync(std::move(job), poster);
+  if (state_->cancellation().stop_requested()) {
+    SetOverloaded(response);
+    co_return;
+  }
   if (!tokens.ok()) {
     SetError(response, EncodeErrorStatus(tokens.status()), tokens.status());
     co_return;

@@ -9,8 +9,6 @@
 namespace inferx {
 
 class Engine;
-class EngineCore;
-class TokenizerPool;
 
 }  // namespace inferx
 
@@ -19,8 +17,7 @@ namespace inferx::server {
 /// \brief The serving application: the assembly root and lifecycle
 ///        owner.
 ///
-/// Create builds the app in construction order — tokenizer pool,
-/// engine core, endpoint handlers with the route table, HTTP frontend —
+/// Create builds the engine, endpoint handlers, routes and HTTP frontend
 /// and wires the engine failure hook to the frontend drain. Run()
 /// serves until a shutdown signal drains the frontend, then stops the
 /// engine; destruction unwinds the components in reverse order.
@@ -34,12 +31,10 @@ class ServeApp {
   static StatusOr<std::unique_ptr<ServeApp>> Create(
       const ServeConfig& config);
 
-  /// \brief Test seam: assembles an app over pre-built components.
-  ///        \p engine may be null (completion/embedding routes are
-  ///        then not registered). Does not validate the config.
+  /// Assemble the frontend over an injected engine, including tokenizer-only
+  /// engines that omit inference routes.
   static StatusOr<std::unique_ptr<ServeApp>> CreateForTest(
-      const ServeConfig& config, std::unique_ptr<TokenizerPool> tokenizers,
-      std::unique_ptr<EngineCore> engine);
+      const ServeConfig& config, std::unique_ptr<Engine> engine);
 
   ~ServeApp();
 

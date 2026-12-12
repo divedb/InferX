@@ -48,7 +48,7 @@ Router BuildRoutes(const HandlerDeps& deps) {
 
   routes.Add(cin::http_method::POST, "/v1/detokenize",
              /*require_auth=*/true,
-             std::make_unique<DetokenizeHttpHandler>(deps.engine));
+             std::make_unique<DetokenizeHttpHandler>(*deps.engine, *deps.state));
 
   // ---- GET -----------------------------------------------------------
 

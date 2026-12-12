@@ -626,7 +626,10 @@ TEST_F(EngineLoopTest, RunFiresFailureHookAndFailsAllOnFatalError) {
       std::unique_ptr<StepExecutor>(executor));
 
   std::atomic<int> hook_calls{0};
-  loop_->SetFailureHook([&](const Status&) { hook_calls.fetch_add(1); });
+  loop_->SetFailureHook([&](const Status&) {
+    EXPECT_EQ(loop_->outputs().NumLive(), 0u);
+    hook_calls.fetch_add(1);
+  });
 
   std::thread engine([this] { loop_->Run(); });
 

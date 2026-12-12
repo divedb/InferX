@@ -5,6 +5,7 @@
 #include "ylt/coro_http/coro_http_server.hpp"
 
 #include "http_handler.h"
+#include "server/server_state.h"
 
 namespace inferx {
 
@@ -21,16 +22,16 @@ using cinatra::coro_http_response;
 ///        decode tokenizer (decode is fast and needs no queueing).
 class DetokenizeHttpHandler : public HttpHandler {
  public:
-  /// \param engine Provides the per-thread decode instance
-  ///                   (must be non-null).
-  explicit DetokenizeHttpHandler(Engine* engine);
+  /// Decode on the calling thread while holding an ungated drain slot.
+  DetokenizeHttpHandler(Engine& engine, ServerState& state);
 
   async_simple::coro::Lazy<void> Handle(
       coro_http_request& request,
       coro_http_response& response) override;
 
  private:
-  Engine* engine_;
+  Engine& engine_;
+  ServerState& state_;
 };
 
 }  // namespace inferx::server::http

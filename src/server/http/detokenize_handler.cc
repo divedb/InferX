@@ -11,8 +11,8 @@ namespace inferx::server::http {
 
 namespace cin = ::cinatra;
 
-DetokenizeHttpHandler::DetokenizeHttpHandler(Engine* engine)
-    : engine_(engine) {}
+DetokenizeHttpHandler::DetokenizeHttpHandler(Engine& engine, ServerState& state)
+    : engine_(engine), state_(state) {}
 
 async_simple::coro::Lazy<void> DetokenizeHttpHandler::Handle(
     coro_http_request& request, coro_http_response& response) {
@@ -21,7 +21,12 @@ async_simple::coro::Lazy<void> DetokenizeHttpHandler::Handle(
     SetError(response, cin::status_type::bad_request, rpc.status());
     co_return;
   }
-  auto text = engine_->Decode(rpc->tokens);
+  ServerState::Guard guard(state_, /*gated=*/false);
+  if (!guard.admitted()) {
+    SetOverloaded(response);
+    co_return;
+  }
+  auto text = engine_.Decode(rpc->tokens);
   if (!text.ok()) {
     SetError(response, cin::status_type::internal_server_error, text.status());
     co_return;

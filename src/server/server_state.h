@@ -1,8 +1,11 @@
 #ifndef INFERX_SERVER_SERVER_STATE_H_
 #define INFERX_SERVER_SERVER_STATE_H_
 
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <mutex>
+#include <stop_token>
 
 namespace inferx::server {
 
@@ -27,6 +30,11 @@ class ServerState {
   ///        server): new requests are rejected, in-flight coroutines
   ///        keep running to completion.
   void BeginDrain();
+
+  // Called on the Run thread after BeginDrain. At the deadline request
+  // cancellation, then keep the IO pool alive through the last callback.
+  void WaitForDrain(std::chrono::steady_clock::duration timeout);
+  std::stop_token cancellation() const { return cancel_.get_token(); }
 
   bool draining() const;
 
@@ -61,6 +69,8 @@ class ServerState {
   // Admission and BeginDrain must be ordered: shutdown may stop the IO
   // loop as soon as it observes zero in-flight requests after BeginDrain.
   mutable std::mutex mu_;
+  std::condition_variable drained_;
+  std::stop_source cancel_;
   std::size_t inflight_ = 0;
   bool draining_ = false;
 };

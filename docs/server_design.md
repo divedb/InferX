@@ -242,10 +242,10 @@ server.Shutdown();  // external drain trigger
   four business parameters the pre-refactor constructor took
   (tokenizers, engine, served name, sampling defaults) moved to
   endpoint-handler construction inside `BuildRoutes` (§5.4, §10).
-- `Run()` installs SIGTERM/SIGINT handlers (asio signal_set on a
-  dedicated thread; both trigger a graceful drain) and blocks in
-  coro_http's accept loop (`sync_start`). Construction/validation
-  errors are reported as its return value.
+- `Run()` installs an Asio signal set for SIGTERM and SIGINT and starts
+  the accept loop with `async_start()`. The calling thread waits for a
+  signal, a transport error or an external shutdown request. It owns the
+  drain sequence and returns any listen or accept error.
 - Pimpl: the public header — and anything including it — sees no
   coro_http/asio types. `coro_http_server` is not a process-wide
   singleton; tests run a second instance on another port.
@@ -297,9 +297,8 @@ kTerminal → finish frames + [DONE] (streaming) / JSON (buffered)
   the handler, a dead one fails the write and cancels the session
   (dropping the stream also cancels: `EventStream`'s destructor
   triggers the abort hook).
-- Cancellation today covers dead connections and stream drops.
-  Disconnect hooks, queue-wait/request/stream-write timeouts, and
-  drain-deadline cancellation are pending (§14).
+- Cancellation covers failed writes, dropped streams and the shutdown
+  deadline (§9). Per-request and per-write deadlines remain separate work.
 
 ### 5.3 Auth
 
@@ -392,7 +391,7 @@ from direct and HTTP calls against the same injected backend.
 A failed streaming write cancels the session and stops further writes.
 The handler keeps its admission slot and drains the stream through the terminal.
 Detecting disconnects before the first write and enforcing per-request
-timeouts and the drain deadline remain pending (§14).
+timeouts remain pending (§14).
 
 ---
 
@@ -412,10 +411,9 @@ timeouts and the drain deadline remain pending (§14).
 - `RequestStream::State`: one mutex guards the event queue and waiter.
 - `HFTokenizer`: NOT thread-safe — one instance per worker and one per
   IO thread (lazy), never shared on the `Create()` path.
-- Endpoint handlers: each request coroutine runs on its IO loop;
-  `ServerState`'s
-  atomics (in-flight count, drain flag) are the only cross-request
-  mutable serving state.
+- Endpoint handlers run on the connection's IO loop. `ServerState` uses
+  one mutex for admission and drain accounting. Cancellation callbacks
+  run outside that mutex and schedule socket work on the IO loop.
 - `HttpServer::Shutdown`, `InferenceService` methods:
   thread-safe.
 
@@ -449,22 +447,26 @@ Where coroutines are used — and where they are not:
 
 ## 9. Graceful Shutdown
 
-Triggered by SIGTERM/SIGINT (installed by `Run()`), the engine failure
-hook (`SetFailureHook` → `ServeApp::RequestShutdown()`, wired since
-Step 4 — the engine thread fires it once the integration lands), or an
-admin endpoint.
+`HttpServer::Shutdown` closes admission and wakes the thread running
+`HttpServer::Run`. Concurrent callers can request shutdown safely, including
+before the listener starts. On fatal execution errors, `EngineLoop` closes
+the command queue and publishes error terminals for queued and active
+requests before invoking the failure hook. The hook only requests shutdown.
 
-```
-Phase 1: Reject   — ServerState::BeginDrain(): admission fails (503),
-                    /health answers 503 "draining".
-Phase 2: Drain    — in-flight coroutines run to completion; the server
-                    polls inflight every 20 ms (drain_timeout cap).
-Phase 3: Quit     — server_.stop() closes remaining connections and
-                    joins the IO pool; Run() returns.
-Phase 4: Engine   — ServeApp::Run, after the frontend drain:
-                    engine->RequestStop(); WaitStopped();
-                    components unwind in reverse construction order.
-```
+1. New generation, embedding, tokenize and detokenize requests receive
+   HTTP 503 after validation. Health checks report draining.
+2. The Run thread waits on the in-flight count for up to `drain_timeout`.
+   At expiry it requests cancellation through a shared stop token. Each
+   live session cancels its stream. Streaming handlers also close the
+   socket on the connection executor to interrupt blocked SSE writes.
+3. Guards stay active until pending encodes have resumed and sessions have
+   consumed their final events. A synchronous tokenizer call must return
+   before the worker can post its callback. The grace period bounds the
+   time before cancellation, so total shutdown time can exceed it.
+4. Once the last guard is released, the frontend stops the listener and
+   joins the IO pool. `ServeApp` stops and joins the engine workers and
+   clears the failure hook before releasing the frontend. Destruction
+   releases the backend and tokenizer pool in that order.
 
 ---
 
@@ -497,10 +499,9 @@ engine_->SetFailureHook([this](Status status) {
 
 `Run()` blocks in the frontend through the drain, then stops the engine
 (`RequestStop` → `WaitStopped`) before the components unwind. The
-public header is pimpl-clean. `CreateForTest(config, tokenizers,
-engine)` assembles an app over injected components — the
-`serve_app_test` assembly tests drive the failure hook and teardown
-that way.
+public header is pimpl-clean. `CreateForTest(config, engine)` validates the frontend
+settings and accepts an assembled engine. Tests exercise bind failures,
+concurrent shutdown, restart and the failure hook through this entry point.
 
 ## 11. Directory Structure / Dependency Direction
 

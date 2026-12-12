@@ -164,6 +164,14 @@ async_simple::coro::Lazy<void> CompletionHttpHandler<Rpc>::Handle(
   TaskPoster poster = MakeTaskPoster(request.get_conn());
   CompletionStream stream = engine_.Generate(std::move(completion), poster);
 
+  // Destroy the registration before the stream and its admission guard.
+  // Closing the socket on its executor also unblocks a slow SSE write.
+  auto writer = rpc->stream ? request.get_conn()->shared_from_this() : nullptr;
+  std::stop_callback cancel(state_.cancellation(), [&stream, &poster, writer] {
+    stream.Cancel();
+    if (writer) poster.post([writer] { writer->close(); });
+  });
+
   // 4. Consume: the session's events drive everything after here.
   RequestMeta meta;
   CompletionEvent terminal;        // Filled by the terminal event.
@@ -238,6 +246,10 @@ async_simple::coro::Lazy<void> CompletionHttpHandler<Rpc>::Handle(
     }
   }
   if (dead) co_return;
+  if (state_.cancellation().stop_requested()) {
+    if (!rpc->stream) SetOverloaded(response);
+    co_return;
+  }
 
   // 5. Respond.
   if (rpc->stream) {

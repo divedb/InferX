@@ -69,15 +69,19 @@ class HttpServerTest : public ::testing::Test {
   }
 
   virtual std::size_t QueueLimit() const { return 8; }
+  virtual std::shared_ptr<FakeTokenizer> MakeTokenizer() {
+    return std::make_shared<FakeTokenizer>();
+  }
 
   void SetUp() override {
     auto pool = TokenizerPool::CreateForTest(
-        {std::make_shared<FakeTokenizer>()}, QueueLimit());
+        {MakeTokenizer()}, QueueLimit());
     ASSERT_TRUE(pool.ok()) << pool.status();
     auto engine = Engine::CreateForTest(std::move(*pool), MakeEngine());
     ASSERT_TRUE(engine.ok()) << engine.status();
     engine_ = std::move(*engine);
     ServerConfig config = TestConfig(kPort);
+    config.drain_timeout = 1s;
     state_ = std::make_unique<ServerState>(config.max_inflight_requests);
     http::HandlerDeps deps;
     deps.engine = engine_.get();
@@ -329,6 +333,7 @@ TEST_F(HttpServerTest, DrainRejectsNewSessionsAndTokenizeAfterValidation) {
             503);
   EXPECT_EQ(Post("/v1/completions", R"({"prompt":"ab"})").status, 503);
   EXPECT_EQ(Post("/v1/tokenize", R"({"text":"ab"})").status, 503);
+  EXPECT_EQ(Post("/v1/detokenize", R"({"tokens":[97]})").status, 503);
   EXPECT_EQ(state_->inflight(), 0u);
 }
 
@@ -434,6 +439,94 @@ class HeldSessionTest : public HttpServerTest {
   std::future<RequestStreamProducer> submitted_;
   std::future<void> cancelled_;
 };
+
+class BlockedEncodeTest : public HttpServerTest {
+ protected:
+  std::shared_ptr<FakeTokenizer> MakeTokenizer() override { return tokenizer_; }
+  std::shared_ptr<FakeTokenizer> tokenizer_ = std::make_shared<FakeTokenizer>();
+};
+
+TEST_F(BlockedEncodeTest, TimeoutKeepsExecutorAliveUntilEncodeResumes) {
+  std::unique_lock block(tokenizer_->observations().mu);
+  auto request = std::async(std::launch::async, [this] {
+    return Post("/v1/completions", R"({"prompt":"ab"})");
+  });
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!state_->inflight() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(state_->inflight(), 1u);
+  std::promise<void> timed_out;
+  std::stop_callback observe(state_->cancellation(), [&] { timed_out.set_value(); });
+  server_->Shutdown();
+  EXPECT_EQ(timed_out.get_future().wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(state_->inflight(), 1u);
+  block.unlock();
+  request.get();
+  serve_thread_.join();
+  EXPECT_EQ(state_->inflight(), 0u);
+}
+
+TEST_F(HeldSessionTest, TimeoutAbortsEmbeddingAndWaitsForTerminal) {
+  auto request = std::async(std::launch::async, [this] {
+    return Post("/v1/embeddings", R"({"input":"ab"})");
+  });
+  ASSERT_EQ(submitted_.wait_for(5s), std::future_status::ready);
+  auto producer = submitted_.get();
+  server_->Shutdown();
+  EXPECT_EQ(cancelled_.wait_for(5s), std::future_status::ready);
+  EXPECT_EQ(state_->inflight(), 1u);
+  StreamEvent aborted;
+  aborted.terminal = true;
+  aborted.reason = FinishReason::kAborted;
+  producer.Push(std::move(aborted));
+  request.get();
+  serve_thread_.join();
+  EXPECT_EQ(state_->inflight(), 0u);
+}
+
+class SlowReaderTest : public HeldSessionTest {
+ protected:
+  std::shared_ptr<FakeTokenizer> MakeTokenizer() override {
+    auto pieces = FakeTokenizer::DefaultPieces();
+    pieces[1] = std::string(64 * 1024, 'x');
+    return std::make_shared<FakeTokenizer>(std::move(pieces));
+  }
+};
+
+TEST_F(SlowReaderTest, TimeoutInterruptsBlockedSseWrite) {
+  asio::ip::tcp::iostream client;
+  client.expires_after(5s);
+  client.connect("127.0.0.1", std::to_string(kPort));
+  client.socket().set_option(asio::socket_base::receive_buffer_size(1024));
+  const std::string body = R"({"prompt":"ab","stream":true})";
+  client << "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: "
+         << body.size() << "\r\n\r\n" << body << std::flush;
+  ASSERT_EQ(submitted_.wait_for(5s), std::future_status::ready);
+  auto producer = submitted_.get();
+  std::string line;
+  std::getline(client, line);
+  EXPECT_NE(line.find("200"), std::string::npos);
+  // Keep the socket open without reading any frames. Fill its write buffer.
+  for (int i = 0; i < 128; ++i) {
+    StreamEvent batch;
+    batch.tokens = {1};
+    producer.Push(std::move(batch));
+  }
+  server_->Shutdown();
+  EXPECT_EQ(cancelled_.wait_for(5s), std::future_status::ready);
+  StreamEvent aborted;
+  aborted.terminal = true;
+  aborted.reason = FinishReason::kAborted;
+  producer.Push(std::move(aborted));
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (state_->inflight() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(state_->inflight(), 0u);
+  client.socket().close();
+}
 
 TEST_F(HeldSessionTest, DrainLetsAdmittedRequestFinish) {
   auto first = std::async(std::launch::async, [this] {
