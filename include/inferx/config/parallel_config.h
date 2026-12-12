@@ -57,8 +57,6 @@ struct ParallelConfig {
   /// EXAMPLE: --tensor-parallel-size 2
   int tensor_parallel_size = 1;
 
-  int expert_parallel_size = 1;
-
   /// Expert parallelism: place whole MoE experts on different ranks instead of
   /// sharding each expert with TP. Tokens are routed with all-to-all
   /// dispatch/combine. This is not an independent axis: the EP group reuses the
@@ -76,7 +74,6 @@ struct ParallelConfig {
   /// @{
   int tensor_parallel_rank = 0;
   int pipeline_parallel_rank = 0;
-  int data_parallel_rank = 0;
   /// @}
 
   /// true : attention is data-parallel across `dp` ranks (each has its own batch and KV),
@@ -131,7 +128,7 @@ struct ParallelConfig {
       return InvalidArgumentError("parallel sizes must be positive");
     }
 
-    if (tensor_parallel_rank < 0 || pipeline_parallel_rank < 0 || data_parallel_rank < 0) {
+    if (tensor_parallel_rank < 0 || pipeline_parallel_rank < 0) {
       return InvalidArgumentError("rank out of range for its group size");
     }
 

@@ -17,7 +17,7 @@ class ServeApp::Impl {
   ~Impl() { StopEngine(); }
 
   Status Run();
-  void RequestShutdown();
+  void Shutdown();
 
  private:
   void StopEngine() {
@@ -47,7 +47,7 @@ ServeApp::Impl::Impl(const ServeConfig& config, std::unique_ptr<Engine> engine)
   // StopEngine joins the loop before the captured frontend is destroyed.
   engine_->SetFailureHook([this](Status status) {
     INFERX_LOG(ERROR) << "engine failure; draining the frontend: " << status;
-    RequestShutdown();
+    Shutdown();
   });
 }
 
@@ -57,7 +57,7 @@ Status ServeApp::Impl::Run() {
   return status;
 }
 
-void ServeApp::Impl::RequestShutdown() {
+void ServeApp::Impl::Shutdown() {
   http_server_->Shutdown();
 }
 
@@ -89,6 +89,6 @@ ServeApp::~ServeApp() = default;
 
 Status ServeApp::Run() { return impl_->Run(); }
 
-void ServeApp::RequestShutdown() { impl_->RequestShutdown(); }
+void ServeApp::Shutdown() { impl_->Shutdown(); }
 
 }  // namespace inferx::server

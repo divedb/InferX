@@ -102,3 +102,10 @@ inferx_add_test(
   LABELS unit
   GPU
 )
+
+inferx_add_test(
+  NAME engine_example_test
+  SRCS engine_example_test.cc
+  DEPS inferx_example_generation inferx_test_core
+  LABELS unit
+)

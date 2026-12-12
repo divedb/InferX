@@ -27,7 +27,7 @@ build/tests/server/inferx_completion_service_test --gtest_filter='*Cancellation*
 | 编码恢复前取消 | 暂停编码完成回调，先取消再恢复。当前仍提交并发出 Started，随后转发取消。Step 1 改为跳过提交时同步修改此断言 |
 | 首批输出后取消 | 假后端独立控制首批和终态。取消传到后端，终态前仍占名额，收到 kAborted 后释放，输出计数为 2 |
 
-测试入口见 [HTTP](../tests/server/http_server_test.cc) 和 [会话](../tests/server/completion_service_test.cc)。假后端记录的是会话层对取消的转发，真实 EngineCore 的 hook 缺失仍留给 Step 1。
+测试入口见 [HTTP](../tests/server/http_server_test.cc) 和 基线的 `tests/server/completion_service_test.cc`（现已迁移到[生成测试](../tests/unit/engine/engine_generation_test.cc)）。假后端记录的是会话层对取消的转发，真实 EngineCore 的 hook 缺失仍留给 Step 1。
 
 ## GPU 与 HTTP 实测
 

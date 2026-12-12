@@ -48,7 +48,7 @@ class ServeApp {
 
   /// \brief Thread-safe, idempotent external shutdown trigger (the
   ///        engine failure hook and admin endpoints land here).
-  void RequestShutdown();
+  void Shutdown();
 
  private:
   ServeApp(const ServeConfig& config, std::unique_ptr<Engine> engine);

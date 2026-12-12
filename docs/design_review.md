@@ -1,5 +1,7 @@
 # InferX 架构 Review 与重设计（2026-12-11）
 
+> 本文保留重构前的评审记录。下文的 CompletionService、InferenceService、EngineCore stub 和 worker_main 描述历史实现。现在由 Engine::Generate 进入 EngineCore 的引擎线程。现行接口见 [Engine](../include/inferx/engine/engine.h) 和[请求生命周期](request_lifecycle.md)。
+
 > 范围：`src/` + `include/` 全量通读（约 120 个文件）。聚焦请求生命周期：
 > HttpServer / TokenizerPool / Scheduler / EngineCore(LLMEngine) / ModelRunner /
 > Worker / attention backend / MoE backend / kernels。

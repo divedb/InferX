@@ -10,6 +10,11 @@ Engine::Generate 和 Engine::Embed 的协程持有这两个组件的共享引用
 Embedding 只输出一个终态，详见 [会话与 HTTP 映射](server_design.md#55-generation-and-embedding-sessions)。
 独立分词接口直接调用 Engine::EncodeAsync 和 Engine::Decode。
 
+[独立 C++ 示例](../examples/cpp/generate.h)从 `Engine::Generate` 进入同一条链路。
+调用方提供 `TaskPoster::post`，在自己的事件循环上依次读取 `CompletionStream`。
+首个事件可能直接是错误终态。已读到 `kStarted` 时可以用 `Engine::Cancel(request_id)`，
+尚未获得 ID 时可以调用 `stream.Cancel()`。取消后仍需运行事件循环，直到会话清理完成。
+
 ## 1. 全景时序图
 
 ```mermaid
@@ -87,13 +92,13 @@ flowchart TD
     B --> B1[SubmitCommand → SubmitToScheduler<br/>移动 Request 到 Scheduler.AddRequest<br/>+ OutputProcessor.Register]
     B --> B2[CancelCommand → AbortRequests]
     B --> B3[ResumeCommand → SetPaused false]
-    B --> B4[StopCommand → 退出]
-    B1 & B2 & B3 & B4 --> C{Scheduler.Schedule}
+    B --> B4[StopCommand → 关闭队列并结束剩余流]
+    B1 & B2 & B3 --> C{Scheduler.Schedule}
     C --> C1["running 队列: paused 请求直接让位<br/>每条得 1 token(decode) 或下一个 chunk(prefill)<br/>prefix caching 时 chunk 裁到块边界"]
     C1 --> C2["Cache().Reserve 申请KV页<br/>失败 → PreemptNewestAfter 抢占最新者"]
     C2 --> C3["waiting 队列按到达序准入<br/>(槽位/预算/KV 允许时)"]
     C3 --> D{plan 非空?}
-    D -->|是| E["ModelRunner.ExecuteModel(step)"]
+    D -->|是| E["StepExecutor.Execute → ModelRunner.ExecuteModel<br/>仅含 finished 或 preempted 通知也要更新行状态"]
     E --> E1["InputBatch diff + Condense<br/>主机重建 ids/positions → H2D 上传"]
     E1 --> E2["attention->BeginStep:<br/>元数据写入持久 device buffer"]
     E2 --> E3{decode 且 bs 命中 graph 阶梯?}
@@ -134,6 +139,9 @@ sequenceDiagram
 drain hook 在消费者线程触发，所以 resume 必须走命令队列回到引擎线程——
 这也是 ResumeCommand 存在的原因（docs/design_review.md §5.6）。
 
+这里计数的是引擎到会话的 token 积压。会话到 HTTP 的文本队列独立，
+慢客户端可能让文本累积，token 阈值无法限制这部分内存。
+
 ## 4. 取消与失败路径
 
 | 路径 | 触发 | 表现 |
@@ -159,21 +167,45 @@ embedding 会话收到取消信号，SSE 连接在自己的 IO 线程关闭，�
 已开始的同步编码需要先返回，回调恢复协程后才能释放 Guard。最后一个 Guard 释放后，
 前端停止 IO 线程，ServeApp 再停止引擎并清除故障回调。
 
+```mermaid
+sequenceDiagram
+    participant E as EngineLoop
+    participant R as Run 线程
+    participant H as HTTP IO 线程
+    opt 引擎故障
+        E->>E: 关闭队列，处理未提交到调度器的请求，FailAll
+        E-->>H: 投递错误终态
+        E->>R: 故障回调请求 Shutdown
+    end
+    R->>R: 等待已准入的 Guard 释放
+    opt 超出 drain_timeout
+        R->>H: 取消会话，投递 SSE 连接关闭操作
+        H->>E: 已提交的请求转发取消
+    end
+    H-->>R: 编码回调和会话结束，最后一个 Guard 释放
+    R->>R: 停止监听并回收 IO 线程
+    R->>E: Engine.RequestStop 和 WaitStopped
+    R->>R: 清除故障回调
+```
+
 ## 5. Request 状态（调度器视角）
 
 ```mermaid
 stateDiagram-v2
-    [*] --> waiting : AddRequest 准入
-    waiting --> running : Schedule 按到达序准入<br/>(首chunk=预算裁剪的prefill)
-    running --> paused : OutputProcessor pending > cap<br/>(背压, 见 §3)
-    paused --> running : ResumeCommand (drain < cap/2)
-    running --> waiting : 被抢占 (KV不足, 最新者优先让位)
-    running --> finished : eos / max_tokens / abort / error
-    finished --> [*] : PopFinished → terminal event
+    [*] --> kWaiting : AddRequest
+    kWaiting --> kRunning : Schedule
+    kRunning --> kPreempted : Preempt
+    kPreempted --> kWaiting : MarkWaiting 并插回队首
+    kWaiting --> kFinished : 取消
+    kRunning --> kFinished : 停止条件、长度上限、取消或错误
+    kPreempted --> kFinished : Finish
+    kFinished --> [*] : PopFinished 后发送终态
 ```
 
-`paused` 的设计要点：yield 而非 preempt——保留 KV 页与已算进度，
-只让出当步调度；preempt 才会丢 KV 回到 waiting 重算（docs/design_review.md §5.6）。
+[`RequestStatus`](../include/inferx/engine/request_types.h) 有四种状态。
+`SetPaused` 只设置背压标志，保留 KV 页与计算进度。暂停期间仍可取消。
+积压降到阈值的一半或更低时，`ResumeCommand` 清除标志。抢占会释放请求持有的
+KV 页并经过 `kPreempted` 回到等待队列，重新调度时可复用仍在缓存中的前缀。
 
 ## 6. 关键线程与协程边界
 
@@ -187,8 +219,8 @@ stateDiagram-v2
 [会话类型](../include/inferx/engine/session_types.h)由引擎公开。分词池为每个调用线程
 按需加载解码器并持有到池析构。每个生成会话单独持有 StreamDetokenizer，独立缓冲未完成的 UTF-8 字节。
 
-跨线程的只有两类原语：`EngineCommandQueue::Push`（生产者 → 引擎）
-和 `EventStream::Push` + `TaskPoster`（生产者 → 消费者唤醒）。
+提交和输出通过`EngineCommandQueue::Push`（生产者 → 引擎）
+和 `EventStreamProducer::Push` + `TaskPoster`（生产者 → 消费者唤醒）传递。
 会话在编码和长度校验后独占构造 Request，默认记录当前单调时钟时间。
 提交时移动所有权，调用方不再使用原对象及其 token 视图。引擎线程在移动前保存 ID，
 调度器接收成功才注册输出流。ID 保留到 PopFinished，覆盖等待、执行、抢占和待交付的终态。

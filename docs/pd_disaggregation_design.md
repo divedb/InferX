@@ -1,5 +1,7 @@
 # PD 分离(Prefill/Decode Disaggregation)移植设计
 
+> 本文是 PD 设计提案。下文 GenerateRequest 指旧版提交参数。实现提案时需从 GenerationInput 经 SessionResources::Submit 传入 Request，当前 API 尚无这些 PD 字段。现行接口见 [Engine](../include/inferx/engine/engine.h) 和[请求生命周期](request_lifecycle.md)。
+
 调研对象:sglang **v0.5.1**(`python/sglang/srt/disaggregation/` + `managers/` 集成点)。目标:让 InferX 的两个进程实例分别承担 prefill 与 decode 角色,prefill 算完 prompt 后把 KV 直接搬进 decode 实例的显存池,消除 prefill 对 decode 的调度干扰。
 
 ---

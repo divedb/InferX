@@ -1,0 +1,8 @@
+add_library(inferx_example_generation INTERFACE)
+target_include_directories(inferx_example_generation INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(inferx_example_generation INTERFACE inferx::engine inferx::async_simple)
+# SimpleExecutor only schedules continuations here. Avoid a host-dependent libaio link.
+target_compile_definitions(inferx_example_generation INTERFACE ASYNC_SIMPLE_HAS_NOT_AIO)
+
+add_executable(inferx_engine_example main.cc)
+target_link_libraries(inferx_engine_example PRIVATE inferx_example_generation)

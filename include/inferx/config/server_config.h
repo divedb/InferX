@@ -66,81 +66,25 @@ struct ServerConfig {
   /// EXAMPLE: "body_limit": 33554432
   std::size_t body_limit = 32 * 1024 * 1024;
 
-  /// Hard per-request cap on tokens buffered between the engine and the
-  /// HTTP writer; overflow cancels the request as a slow client.
-  /// EXAMPLE: "max_pending_tokens": 1024
-  std::size_t max_pending_tokens = 1024;
-
-  /// Maximum decoded output bytes per request (must be at least
-  /// max_write_batch_bytes); excess fails the request with
-  /// output_limit_exceeded.
-  /// EXAMPLE: "max_output_bytes": 8388608
-  std::size_t max_output_bytes = 8 * 1024 * 1024;
-
-  /// Maximum bytes of one serialized SSE write batch; larger deltas are
-  /// split on UTF-8 boundaries.
-  /// EXAMPLE: "max_write_batch_bytes": 65536
-  std::size_t max_write_batch_bytes = 64 * 1024;
-
-  /// Bytes the disconnect watcher may read ahead of the current request
-  /// before the connection is closed.
-  /// EXAMPLE: "max_read_ahead_bytes": 16384
-  std::size_t max_read_ahead_bytes = 16 * 1024;
-
   /// Default completions max_tokens when both the request and the
   /// checkpoint are silent (the OpenAI completions default).
   /// EXAMPLE: "default_completion_max_tokens": 16
   std::uint32_t default_completion_max_tokens = 16;
-
-  /// Commit SSE headers at acceptance with keep-alive comment lines
-  /// instead of at the first token; trades real HTTP error statuses for
-  /// earlier first bytes.
-  /// EXAMPLE: "sse_early_headers": true
-  bool sse_early_headers = false;
-
-  /// Time allowed to receive request headers; expiry answers 408 when
-  /// possible and closes.
-  /// EXAMPLE: "header_read_timeout": 10
-  std::chrono::seconds header_read_timeout{10};
-
-  /// Time allowed to receive a request body; expiry answers 408 and closes.
-  /// EXAMPLE: "body_read_timeout": 30
-  std::chrono::seconds body_read_timeout{30};
 
   /// Idle time a keep-alive connection may wait for the next request
   /// before being closed silently.
   /// EXAMPLE: "keepalive_idle_timeout": 60
   std::chrono::seconds keepalive_idle_timeout{60};
 
-  /// Time from engine acceptance to the first token or terminal event,
-  /// including prefill; expiry answers 503 queue_timeout and cancels.
-  /// EXAMPLE: "queue_wait_timeout": 30
-  std::chrono::seconds queue_wait_timeout{30};
-
   /// Total per-request budget; expiry answers 504 before the headers are
   /// committed, or an in-stream error event after.
   /// EXAMPLE: "request_timeout": 600
   std::chrono::seconds request_timeout{600};
 
-  /// Time allowed for one logical stream write; a client that stops
-  /// draining is cancelled and the connection closed.
-  /// EXAMPLE: "stream_write_timeout": 15
-  std::chrono::seconds stream_write_timeout{15};
-
   /// Grace period for in-flight requests to finish after a shutdown signal
   /// before they are cancelled.
   /// EXAMPLE: "drain_timeout": 30
   std::chrono::seconds drain_timeout{30};
-
-  /// Time cleanup waits for the engine to confirm a cancellation before
-  /// abandoning the request.
-  /// EXAMPLE: "cancel_grace": 5
-  std::chrono::seconds cancel_grace{5};
-
-  /// Log prompt and completion payloads; debug builds only — never enable
-  /// in production.
-  /// EXAMPLE: "log_payloads": true
-  bool log_payloads = false;
 
   /// \brief Range and consistency checks for every field.
   ///

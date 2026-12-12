@@ -1,6 +1,6 @@
 # InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
 
-Step 0–9 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+Step 0–10 已执行。见[重构基线](engine_refactor_baseline.md)与[全量回归报告](engine_refactor_results.md)，其中记录了未通过项和对照结果。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
 
 ## 目标与边界
 
@@ -18,7 +18,7 @@ ServeApp
             └── OutputProcessor    token 事件、终态、背压
 ```
 
-| 当前实现 | 目标 | 迁移步骤 |
+| 重构前 | 目标 | 迁移步骤 |
 |---|---|---|
 | CompletionRequest、CompletionService | GenerationInput、Engine::Generate | 4–6 |
 | EmbeddingRequest、EmbeddingService | EmbeddingInput、Engine::Embed | 4、7 |
@@ -179,7 +179,7 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 - [x] 文本、聊天和 embedding 调用 Engine。tokenize、detokenize 和词表查询改用 Step 5 的入口。无推理能力时三个推理路由继续返回 404，其余路由仍可用。
 - [x] 检查 SSE 首帧、缓冲 JSON、断连取消、认证和健康检查。HTTP 层只处理协议校验、响应和准入，不直接创建 Request 或访问 EngineCore。
 - [x] 沿用故障通知。引擎线程只发起非阻塞排空信号，禁止在故障回调内等待自身退出。正常停机先拒绝新请求，排空会话，超时则取消剩余请求；确认回调完成后关闭事件循环，再停止并 join 引擎线程，最后释放 tokenizer。故障时先让所有待处理流得到错误终态，再等待排空。
-- [x] 覆盖 Run 失败、初始化中途失败、并发 RequestShutdown、阻塞编码和慢客户端。清除失败回调后才销毁其借用的对象。
+- [x] 覆盖 Run 失败、初始化中途失败、并发 Shutdown、阻塞编码和慢客户端。清除失败回调后才销毁其借用的对象。
 
 **验收**：http_server_test 与 serve_app_test 通过。连续多次启动、请求、断连、关闭无挂起，无回调访问已析构对象。
 
@@ -223,10 +223,15 @@ rg -n 'server/|cinatra|coro_io' include/inferx/{engine,tokenizer} src/{engine,to
 
 ### Step 10 · 全量回归与文档同步
 
-- [ ] 从新的构建目录完成一次 Release 构建并运行全部测试。对照 Step 0 的注册清单和结果，明确列出跳过项与环境原因。
-- [ ] 固定模型、并发度和采样参数，重跑 Step 0 的性能场景。对比首 token 延迟、吞吐、显存和取消回收情况。对明显偏离重复运行波动范围的指标定位到具体提交。
-- [ ] 更新 [server_design.md](server_design.md) 与 [request_lifecycle.md](request_lifecycle.md) 的时序图、接口、线程归属、取消和关闭流程。检查 [design_review.md](design_review.md) 与 [pd_disaggregation_design.md](pd_disaggregation_design.md) 中的历史接口引用，区分旧设计记录与当前 API。
-- [ ] 添加一段不依赖 HTTP 的 C++ 调用示例并纳入编译测试。核对 public header、示例和文档中的 API 签名一致。
+- [x] 从新的构建目录完成一次 Release 构建并运行全部测试。对照 Step 0 的注册清单和结果，明确列出跳过项与环境原因。
+- [x] 固定模型、并发度和采样参数，重跑 Step 0 的性能场景。对比首 token 延迟、吞吐、显存和取消回收情况。对明显偏离重复运行波动范围的指标定位到具体提交。
+- [x] 更新 [server_design.md](server_design.md) 与 [request_lifecycle.md](request_lifecycle.md) 的时序图、接口、线程归属、取消和关闭流程。检查 [design_review.md](design_review.md) 与 [pd_disaggregation_design.md](pd_disaggregation_design.md) 中的历史接口引用，区分旧设计记录与当前 API。
+- [x] 添加一段不依赖 HTTP 的 C++ 调用示例并纳入编译测试。核对 public header、示例和文档中的 API 签名一致。
+
+**验证记录**
+
+- [C++ 示例](../examples/cpp/main.cc)直接调用 Engine。独立生成、输入错误和后端故障测试连续通过 20 次，真实 Qwen3-0.6B 生成成功。
+- 新建 Release 目录运行全部 60 项测试，并对照 Step 0 版本复测失败项。详见[回归结果和性能分析](engine_refactor_results.md)。
 
 **交付条件**：同一个 Engine 能被 HTTP 与纯 C++ 调用；构造 Request 只有一个生产路径；取消覆盖编码、等待、执行和背压阶段；旧 service 已移除；正常和故障停机均可收尾。
 
@@ -255,7 +260,7 @@ ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
 
 # Step 4–7：编码、解码、会话。新测试名在对应步骤注册
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
-  -R '^(session_types|hf_tokenizer|chat_template|stream_detokenizer|tokenizer_pool|encode_awaiter|engine_generation|engine_embedding)_test$'
+  -R '^(session_types|hf_tokenizer|chat_template|stream_detokenizer|tokenizer_pool|encode_awaiter|engine_generation|engine_embedding|engine_example)_test$'
 
 # Step 2、8：需要允许进程监听本机回环地址
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \

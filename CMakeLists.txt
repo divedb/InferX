@@ -43,6 +43,7 @@ if(INFERX_ENGINE_ENABLED)
   endif()
   add_subdirectory(src)
   add_subdirectory(apps)
+  add_subdirectory(examples/cpp)
   add_subdirectory(adapters/inferx)
 endif()
 

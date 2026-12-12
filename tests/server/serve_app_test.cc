@@ -19,7 +19,7 @@
 
 // Assembly-level tests over ServeApp: component construction order,
 // the engine failure hook → frontend drain wiring, and graceful
-// teardown (docs/server_design.md §10, §13 Step 4).
+// teardown (docs/server_design.md §10).
 namespace inferx::server {
 namespace {
 
@@ -99,13 +99,13 @@ TEST(ServeAppTest, ListenFailureStopsWorkersAndReturnsError) {
   ASSERT_TRUE(app.ok());
   EXPECT_FALSE((*app)->Run().ok());
   EXPECT_EQ(workers->Submit({}).code(), absl::StatusCode::kFailedPrecondition);
-  (*app)->RequestShutdown();
+  (*app)->Shutdown();
 }
 
 TEST(ServeAppTest, ShutdownBeforeRunDoesNotStartListening) {
   auto app = ServeApp::CreateForTest(TestConfig(kPort), FakeEngine());
   ASSERT_TRUE(app.ok());
-  (*app)->RequestShutdown();
+  (*app)->Shutdown();
   EXPECT_TRUE((*app)->Run().ok());
 }
 
@@ -118,7 +118,7 @@ TEST(ServeAppTest, ConcurrentShutdownAllowsRestartOnSamePort) {
     WaitReady("http://127.0.0.1:" + std::to_string(kPort));
     std::vector<std::thread> callers;
     for (int i = 0; i < 8; ++i) {
-      callers.emplace_back([&] { (*app)->RequestShutdown(); });
+      callers.emplace_back([&] { (*app)->Shutdown(); });
     }
     for (auto& caller : callers) caller.join();
     run.join();
@@ -149,7 +149,7 @@ TEST(ServeAppTest, ServesWithoutEngineAndStopsGracefully) {
                 .status,
             200);
 
-  (*app)->RequestShutdown();
+  (*app)->Shutdown();
   serve.join();
   EXPECT_TRUE(run_status.ok()) << run_status;
 }
