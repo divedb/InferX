@@ -1,12 +1,10 @@
 #include "server/completion_service.h"
 
 #include <memory>
-#include <optional>
 #include <utility>
 #include <vector>
 
 #include "async_simple/coro/Lazy.h"
-#include "inferx/core/logging.h"
 #include "inferx/engine/request_stream.h"
 #include "inferx/tokenizer/stream_detokenizer.h"
 #include "server/serving_types.h"
@@ -84,6 +82,15 @@ async_simple::coro::Lazy<void> RunSession(
   // Also forwards cancellation that raced with Submit.
   producer.SetAbortHook([engine] { engine->Cancel(); });
 
+  // Resolve the decoder before the caller commits streaming headers.
+  auto tokenizer = deps.tokenizers->DecodeTokenizerForCurrentThread();
+  if (!tokenizer.ok()) {
+    engine->Cancel();
+    FailSession(producer, SessionFailurePhase::kEngine, tokenizer.status());
+    co_return;
+  }
+  StreamDetokenizer detok(std::move(*tokenizer));
+
   // 4. Started: the handler may commit streaming headers now.
   CompletionEvent started;
   started.kind = CompletionEvent::Kind::kStarted;
@@ -96,25 +103,14 @@ async_simple::coro::Lazy<void> RunSession(
   //    holds split UTF-8 tails across batches (docs/design_review.md
   //    §5.6).
   std::uint32_t completion_tokens = 0;
-  std::optional<StreamDetokenizer> detok;
-  if (auto tokenizer = deps.tokenizers->DecodeTokenizerForCurrentThread();
-      tokenizer.ok()) {
-    detok.emplace(std::move(*tokenizer));
-  } else {
-    INFERX_LOG(ERROR) << "decode tokenizer unavailable: "
-                      << tokenizer.status();
-  }
   while (auto engine_event = co_await engine->Next()) {
     if (engine_event->terminal) {
-      if (detok) {
-        // A max_tokens cut may leave a mid-character tail: emit the
-        // decoded bytes rather than dropping them.
-        if (std::string tail = detok->Flush(); !tail.empty()) {
-          CompletionEvent tail_delta;
-          tail_delta.kind = CompletionEvent::Kind::kTextDelta;
-          tail_delta.text_delta = std::move(tail);
-          producer.Push(std::move(tail_delta));
-        }
+      // A token limit can leave a partial UTF-8 character.
+      if (std::string tail = detok.Flush(); !tail.empty()) {
+        CompletionEvent tail_delta;
+        tail_delta.kind = CompletionEvent::Kind::kTextDelta;
+        tail_delta.text_delta = std::move(tail);
+        producer.Push(std::move(tail_delta));
       }
       CompletionEvent done;
       done.kind = CompletionEvent::Kind::kTerminal;
@@ -135,7 +131,7 @@ async_simple::coro::Lazy<void> RunSession(
         static_cast<std::uint32_t>(engine_event->tokens.size());
     CompletionEvent delta;
     delta.kind = CompletionEvent::Kind::kTextDelta;
-    delta.text_delta = detok ? detok->Feed(engine_event->tokens) : "";
+    delta.text_delta = detok.Feed(engine_event->tokens);
     producer.Push(std::move(delta));
   }
 }

@@ -161,6 +161,22 @@ class PausedEngine final : public InferenceService {
   RequestStreamProducer producer;
 };
 
+TEST(CompletionServiceTest, DecoderFailureCancelsBeforeStarted) {
+  ManualPoster poster;
+  auto pool = FakePool();
+  ASSERT_NE(pool, nullptr);
+  auto engine = std::make_shared<PausedEngine>();
+  CompletionService service{{pool, engine, pool->vocab_info()}};
+  // Shut down after encoding, just before lazy decoder initialization.
+  engine->on_submit = [&] { pool->RequestStop(); };
+  auto outcome = RunSession(service, PlainPrompt("ab"), &poster);
+  EXPECT_TRUE(engine->cancelled->load());
+  EXPECT_FALSE(outcome.got_started);
+  ASSERT_TRUE(outcome.saw_terminal);
+  EXPECT_EQ(outcome.terminal.failure, SessionFailurePhase::kEngine);
+  EXPECT_EQ(outcome.terminal.error.code(), absl::StatusCode::kFailedPrecondition);
+}
+
 TEST(CompletionServiceTest, CancellationBeforeEncodeResumesSkipsSubmission) {
   ManualPoster poster;
   auto pool = FakePool();
