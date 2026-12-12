@@ -2,7 +2,6 @@
 #define INFERX_ENGINE_ENGINE_CORE_H_
 
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -44,10 +43,11 @@ class EngineCore : public InferenceService {
   /// \brief Builds the engine (model load, KV cache pool, warm-up) and
   ///        starts its thread. Fails when the model cannot be loaded or
   ///        declares no EOS tokens.
-  static StatusOr<std::unique_ptr<EngineCore>> Create(
-      const ModelConfig& model, const CacheConfig& cache,
-      const SchedulerConfig& scheduler, const ExecutionConfig& execution,
-      const ParallelConfig& parallel);
+  static StatusOr<std::unique_ptr<EngineCore>> Create(const ModelConfig& model,
+                                                      const CacheConfig& cache,
+                                                      const SchedulerConfig& scheduler,
+                                                      const ExecutionConfig& execution,
+                                                      const ParallelConfig& parallel);
 
   /// \brief Test seam: an EngineCore with no engine behind it — ids are
   ///        real, every submission terminates with kError immediately
@@ -66,8 +66,7 @@ class EngineCore : public InferenceService {
 
   /// \brief Submits a request: translates GenerateRequest into the
   ///        engine-side Request and hands it to the engine thread.
-  StatusOr<RequestStream> Submit(GenerateRequest request,
-                                 TaskPoster poster) override;
+  StatusOr<RequestStream> Submit(GenerateRequest request, TaskPoster poster) override;
 
   /// \brief Cancels a request (idempotent; unknown ids ignored).
   void Cancel(RequestId id) override;

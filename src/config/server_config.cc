@@ -130,6 +130,8 @@ Status CheckPositive(std::chrono::duration<Rep> value, const char* field) {
 
 }  // namespace
 
+// TODO(gc): refactor this messy code to use a generic JSON reader that can handle nested objects
+// and arrays, and to reduce duplication in the validation logic.
 Status ServerConfig::Validate() const {
   if (api.host.empty()) return FieldError("api.host", "must not be empty");
   if (api.port < 1 || api.port > 65535) {
@@ -145,8 +147,7 @@ Status ServerConfig::Validate() const {
   INFERX_RETURN_IF_ERROR(CheckPositive(max_pending_tokens, "max_pending_tokens"));
   INFERX_RETURN_IF_ERROR(CheckPositive(max_read_ahead_bytes, "max_read_ahead_bytes"));
   if (max_write_batch_bytes < 1 || max_output_bytes < max_write_batch_bytes) {
-    return FieldError("max_output_bytes",
-                      "must be at least max_write_batch_bytes");
+    return FieldError("max_output_bytes", "must be at least max_write_batch_bytes");
   }
   if (default_completion_max_tokens < 1) {
     return FieldError("default_completion_max_tokens", "must be at least 1");
@@ -175,38 +176,25 @@ StatusOr<ServerConfig> ServerConfig::FromJson(const json& json_in) {
   ServerConfig config;
   INFERX_RETURN_IF_ERROR(ReadApi(json_in, &config.api));
   INFERX_RETURN_IF_ERROR(ReadSize(json_in, "io_threads", &config.io_threads));
-  INFERX_RETURN_IF_ERROR(
-      ReadSize(json_in, "tokenizer_workers", &config.tokenizer_workers));
-  INFERX_RETURN_IF_ERROR(
-      ReadSize(json_in, "tokenizer_queue_limit", &config.tokenizer_queue_limit));
-  INFERX_RETURN_IF_ERROR(
-      ReadSize(json_in, "max_connections", &config.max_connections));
-  INFERX_RETURN_IF_ERROR(
-      ReadSize(json_in, "max_inflight_requests", &config.max_inflight_requests));
+  INFERX_RETURN_IF_ERROR(ReadSize(json_in, "tokenizer_workers", &config.tokenizer_workers));
+  INFERX_RETURN_IF_ERROR(ReadSize(json_in, "tokenizer_queue_limit", &config.tokenizer_queue_limit));
+  INFERX_RETURN_IF_ERROR(ReadSize(json_in, "max_connections", &config.max_connections));
+  INFERX_RETURN_IF_ERROR(ReadSize(json_in, "max_inflight_requests", &config.max_inflight_requests));
   INFERX_RETURN_IF_ERROR(ReadSize(json_in, "header_limit", &config.header_limit));
   INFERX_RETURN_IF_ERROR(ReadSize(json_in, "body_limit", &config.body_limit));
+  INFERX_RETURN_IF_ERROR(ReadSize(json_in, "max_pending_tokens", &config.max_pending_tokens));
+  INFERX_RETURN_IF_ERROR(ReadSize(json_in, "max_output_bytes", &config.max_output_bytes));
+  INFERX_RETURN_IF_ERROR(ReadSize(json_in, "max_write_batch_bytes", &config.max_write_batch_bytes));
+  INFERX_RETURN_IF_ERROR(ReadSize(json_in, "max_read_ahead_bytes", &config.max_read_ahead_bytes));
   INFERX_RETURN_IF_ERROR(
-      ReadSize(json_in, "max_pending_tokens", &config.max_pending_tokens));
+      ReadUint32(json_in, "default_completion_max_tokens", &config.default_completion_max_tokens));
+  INFERX_RETURN_IF_ERROR(ReadBool(json_in, "sse_early_headers", &config.sse_early_headers));
+  INFERX_RETURN_IF_ERROR(ReadSeconds(json_in, "header_read_timeout", &config.header_read_timeout));
+  INFERX_RETURN_IF_ERROR(ReadSeconds(json_in, "body_read_timeout", &config.body_read_timeout));
   INFERX_RETURN_IF_ERROR(
-      ReadSize(json_in, "max_output_bytes", &config.max_output_bytes));
-  INFERX_RETURN_IF_ERROR(
-      ReadSize(json_in, "max_write_batch_bytes", &config.max_write_batch_bytes));
-  INFERX_RETURN_IF_ERROR(
-      ReadSize(json_in, "max_read_ahead_bytes", &config.max_read_ahead_bytes));
-  INFERX_RETURN_IF_ERROR(ReadUint32(json_in, "default_completion_max_tokens",
-                                    &config.default_completion_max_tokens));
-  INFERX_RETURN_IF_ERROR(ReadBool(json_in, "sse_early_headers",
-                                  &config.sse_early_headers));
-  INFERX_RETURN_IF_ERROR(
-      ReadSeconds(json_in, "header_read_timeout", &config.header_read_timeout));
-  INFERX_RETURN_IF_ERROR(
-      ReadSeconds(json_in, "body_read_timeout", &config.body_read_timeout));
-  INFERX_RETURN_IF_ERROR(ReadSeconds(json_in, "keepalive_idle_timeout",
-                                     &config.keepalive_idle_timeout));
-  INFERX_RETURN_IF_ERROR(
-      ReadSeconds(json_in, "queue_wait_timeout", &config.queue_wait_timeout));
-  INFERX_RETURN_IF_ERROR(
-      ReadSeconds(json_in, "request_timeout", &config.request_timeout));
+      ReadSeconds(json_in, "keepalive_idle_timeout", &config.keepalive_idle_timeout));
+  INFERX_RETURN_IF_ERROR(ReadSeconds(json_in, "queue_wait_timeout", &config.queue_wait_timeout));
+  INFERX_RETURN_IF_ERROR(ReadSeconds(json_in, "request_timeout", &config.request_timeout));
   INFERX_RETURN_IF_ERROR(
       ReadSeconds(json_in, "stream_write_timeout", &config.stream_write_timeout));
   INFERX_RETURN_IF_ERROR(ReadSeconds(json_in, "drain_timeout", &config.drain_timeout));
@@ -239,8 +227,7 @@ json ServerConfig::ToJson() const {
   // round-trips; Validate() has already ruled out negatives.
   out["header_read_timeout"] = static_cast<std::uint64_t>(header_read_timeout.count());
   out["body_read_timeout"] = static_cast<std::uint64_t>(body_read_timeout.count());
-  out["keepalive_idle_timeout"] =
-      static_cast<std::uint64_t>(keepalive_idle_timeout.count());
+  out["keepalive_idle_timeout"] = static_cast<std::uint64_t>(keepalive_idle_timeout.count());
   out["queue_wait_timeout"] = static_cast<std::uint64_t>(queue_wait_timeout.count());
   out["request_timeout"] = static_cast<std::uint64_t>(request_timeout.count());
   out["stream_write_timeout"] = static_cast<std::uint64_t>(stream_write_timeout.count());

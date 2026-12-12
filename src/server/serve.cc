@@ -19,6 +19,7 @@ Status ServeConfig::Validate() const {
 
 Status RunServe(const ServeConfig& config) {
   INFERX_ASSIGN_OR_RETURN(auto app, server::ServeApp::Create(config));
+
   return app->Run();
 }
 
