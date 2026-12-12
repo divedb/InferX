@@ -9,7 +9,7 @@
 
 namespace inferx {
 
-class Engine;
+class TokenizerService;
 
 }  // namespace inferx
 
@@ -23,14 +23,14 @@ using cinatra::coro_http_response;
 class DetokenizeHttpHandler : public HttpHandler {
  public:
   /// Decode on the calling thread while holding an ungated drain slot.
-  DetokenizeHttpHandler(Engine& engine, ServerState& state);
+  DetokenizeHttpHandler(TokenizerService& tokenizer, ServerState& state);
 
   async_simple::coro::Lazy<void> Handle(
       coro_http_request& request,
       coro_http_response& response) override;
 
  private:
-  Engine& engine_;
+  TokenizerService& tokenizer_;
   ServerState& state_;
 };
 

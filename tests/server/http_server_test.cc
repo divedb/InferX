@@ -22,7 +22,7 @@
 #include "ylt/coro_http/coro_http_client.hpp"
 
 // End-to-end tests over the real coro_http frontend: a HttpServer backed
-// by a FakeTokenizer pool and a CPU step executor (emits {97, 98} →
+// by a FakeTokenizer service and a CPU step executor (emits {97, 98} →
 // "ab" then stops) — the full completion flow runs without a GPU. A
 // separate engine-less server asserts the 404 semantics.
 namespace inferx::server {
@@ -74,16 +74,16 @@ class HttpServerTest : public ::testing::Test {
   }
 
   void SetUp() override {
-    auto pool = TokenizerPool::CreateForTest(
-        {MakeTokenizer()}, QueueLimit());
-    ASSERT_TRUE(pool.ok()) << pool.status();
-    auto engine = Engine::CreateForTest(std::move(*pool), MakeEngine());
+    auto service = TokenizerService::CreateForTest(
+        MakeTokenizer(), QueueLimit());
+    ASSERT_TRUE(service.ok()) << service.status();
+    auto engine = Engine::CreateForTest(*service, MakeEngine());
     ASSERT_TRUE(engine.ok()) << engine.status();
     engine_ = std::move(*engine);
     ServerConfig config = TestConfig(kPort);
     config.drain_timeout = 1s;
     state_ = std::make_unique<ServerState>(config.max_inflight_requests);
-    http::HandlerDeps deps;
+    http::HandlerDeps deps{**service};
     deps.engine = engine_.get();
     deps.state = state_.get();
     deps.served_model_name = "test-model";
@@ -355,7 +355,7 @@ class EmbeddingHttpTest : public HttpServerTest,
 
 TEST_P(EmbeddingHttpTest, MatchesDirectEngineResult) {
   test::ManualPoster poster;
-  auto stream = engine_->Embed({"ab"}, poster.poster());
+  auto stream = engine_->Embed({TextPrompt{"ab"}}, poster.poster());
   ASSERT_TRUE(poster.WaitReady(stream));
   auto direct = stream.Next().await_resume();
   ASSERT_TRUE(direct);
@@ -435,6 +435,18 @@ class BlockedEncodeTest : public HttpServerTest {
   std::shared_ptr<FakeTokenizer> MakeTokenizer() override { return tokenizer_; }
   std::shared_ptr<FakeTokenizer> tokenizer_ = std::make_shared<FakeTokenizer>();
 };
+
+TEST_F(BlockedEncodeTest, TokenizeSelectsOnePromptAndAppliesItsOptions) {
+  EXPECT_EQ(Post("/v1/tokenize", R"({"text":"ab","messages":[]})").status, 400);
+  ASSERT_EQ(Post("/v1/tokenize", R"({"text":"ab","add_special_tokens":false})").status,
+            200);
+  ASSERT_EQ(Post("/v1/tokenize", R"({"messages":[],"add_special_tokens":true})").status,
+            200);
+  auto& observed = tokenizer_->observations();
+  std::lock_guard lock(observed.mu);
+  EXPECT_EQ(observed.templates, std::vector<std::string>{"[]"});
+  EXPECT_EQ(observed.add_special, (std::vector<bool>{false, false}));
+}
 
 TEST_F(BlockedEncodeTest, TimeoutKeepsExecutorAliveUntilEncodeResumes) {
   std::unique_lock block(tokenizer_->observations().mu);
@@ -588,15 +600,12 @@ TEST_F(HeldSessionTest, DisconnectKeepsSlotUntilEngineTerminal) {
 TEST_F(HttpServerTest, CompletionWithoutEngineAnswers404) {
   // A server with no inference service: the completion/embedding routes
   // are not registered (decision F) while the rest keeps serving.
-  auto pool = TokenizerPool::CreateForTest(
-      {std::make_shared<FakeTokenizer>()}, 8);
-  ASSERT_TRUE(pool.ok()) << pool.status();
+  auto service = TokenizerService::CreateForTest(
+      std::make_shared<FakeTokenizer>(), 8);
+  ASSERT_TRUE(service.ok()) << service.status();
   ServerConfig config = TestConfig(kPort + 2);
   ServerState state{config.max_inflight_requests};
-  http::HandlerDeps deps;
-  auto engine = Engine::CreateForTest(std::move(*pool), nullptr);
-  ASSERT_TRUE(engine.ok()) << engine.status();
-  deps.engine = engine->get();
+  http::HandlerDeps deps{**service};
   deps.state = &state;
   deps.served_model_name = "test-model";
   deps.default_completion_max_tokens =
@@ -641,16 +650,13 @@ TEST_F(HttpServerTest, BadJsonAnswers400) {
 
 TEST_F(HttpServerTest, BearerAuthRejectsAndAccepts) {
   // A second server with auth enabled on a different port.
-  auto pool = TokenizerPool::CreateForTest(
-      {std::make_shared<FakeTokenizer>()}, 8);
-  ASSERT_TRUE(pool.ok()) << pool.status();
+  auto service = TokenizerService::CreateForTest(
+      std::make_shared<FakeTokenizer>(), 8);
+  ASSERT_TRUE(service.ok()) << service.status();
   ServerConfig config = TestConfig(kPort + 1);
   config.api.api_keys = {"secret-key"};
   ServerState state{config.max_inflight_requests};
-  http::HandlerDeps deps;
-  auto engine = Engine::CreateForTest(std::move(*pool), nullptr);
-  ASSERT_TRUE(engine.ok()) << engine.status();
-  deps.engine = engine->get();
+  http::HandlerDeps deps{**service};
   deps.state = &state;
   deps.served_model_name = "test-model";
   deps.default_completion_max_tokens =

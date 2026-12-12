@@ -1,4 +1,4 @@
-# Engine owns the tokenizer pool and EngineCore. Public generation and
+# Engine shares TokenizerService and owns EngineCore. Public generation and
 # embedding types live in session_types.h.
 inferx_add_library(
   NAME engine

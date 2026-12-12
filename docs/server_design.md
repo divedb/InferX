@@ -11,7 +11,8 @@ the last write and session cleanup.
 flowchart LR
     H[HTTP handler] -->|GenerationInput or EmbeddingInput| E[Engine]
     C[C++ caller] --> E
-    E -->|EncodeAsync| T[TokenizerPool]
+    E -->|EncodeAsync| T[TokenizerService]
+    H -->|tokenize or detokenize| T
     T -->|prompt tokens via TaskPoster| E
     E -->|SessionResources submits Request| B[EngineCore]
     B --> L[EngineLoop]
@@ -69,17 +70,10 @@ struct RequestMeta { std::string id, model; int64_t created; };
 continuations on the caller's event loop. Supply a thread-safe `post`
 that queues work even when called from the event loop itself.
 
-Encode jobs (`tokenizer_pool.h`) and engine stream events
-(`request_stream.h`):
+Prompt inputs and engine stream events:
 
 ```cpp
-struct EncodeJob {
-  std::string text;                      // raw prompt (exactly one of
-  std::string messages_json;             //  the two is populated)
-  ChatTemplateOptions chat_options;
-  EncodeOptions encode_options;
-  std::function<void(StatusOr<std::vector<TokenId>>)> on_done;  // worker thread
-};
+using Prompt = std::variant<TextPrompt, ChatPrompt>;  // tokenizer/prompt.h
 
 struct StreamEvent {
   bool terminal;                         // exactly once, always last
@@ -93,29 +87,25 @@ struct StreamEvent {
 
 ---
 
-## 3. TokenizerPool
+## 3. TokenizerService
 
-The [pool](../include/inferx/tokenizer/tokenizer_pool.h) and
-[incremental decoder](../include/inferx/tokenizer/stream_detokenizer.h)
-belong to `inferx::tokenizer`. Implementations live in `src/tokenizer/`.
-The pool, awaiter and UTF-8 tests link directly to this target.
-
-Bounded prompt-encoding pool plus lazy per-thread decode instances.
+[TokenizerService](../include/inferx/tokenizer/tokenizer_service.h) belongs to
+`inferx::tokenizer`. The HTTP tokenization handlers and engine sessions share
+one service. Its [private pool](../src/tokenizer/tokenizer_pool.h) owns the
+bounded queue, callback jobs and per-thread decoders.
 
 ```cpp
-class TokenizerPool {
+class TokenizerService {
  public:
-  static StatusOr<std::unique_ptr<TokenizerPool>> Create(
+  static StatusOr<std::shared_ptr<TokenizerService>> Create(
       const ModelConfig& model, size_t workers, size_t queue_limit);
-  static StatusOr<std::unique_ptr<TokenizerPool>> CreateForTest(
-      std::vector<std::shared_ptr<Tokenizer>> instances,
-      size_t queue_limit);
-
-  Status Submit(EncodeJob job);                    // callback core
-  EncodeAwaitable EncodeAsync(EncodeJob job, TaskPoster poster);
-
-  StatusOr<std::shared_ptr<Tokenizer>> DecodeTokenizerForCurrentThread();
+  EncodeAwaitable EncodeAsync(Prompt prompt, TaskPoster poster);
+  StatusOr<std::string> Decode(std::span<const TokenId> ids,
+                               bool skip_special_tokens = true);
+  StatusOr<StreamDetokenizer> CreateStreamDetokenizer();
   VocabInfo vocab_info() const;
+  void RequestStop();
+  void WaitStopped();
 };
 ```
 
@@ -162,25 +152,29 @@ Selected declarations from [engine.h](../include/inferx/engine/engine.h) follow.
 static StatusOr<std::unique_ptr<Engine>> Create(
     const ModelConfig& model, const CacheConfig& cache,
     const SchedulerConfig& scheduler, const ExecutionConfig& execution,
-    const ParallelConfig& parallel, std::size_t tokenizer_workers,
-    std::size_t tokenizer_queue_limit);
+    const ParallelConfig& parallel, std::shared_ptr<TokenizerService> tokenizers);
 CompletionStream Generate(GenerationInput input, TaskPoster poster);
 EmbeddingStream Embed(EmbeddingInput input, TaskPoster poster);
 void Cancel(RequestId id);
 ```
 
-Set exactly one of `prompt` and `messages_json` and supply validated sampling
-settings. Read events with `co_await stream.Next()`. Check the terminal even
+Generation, embedding and asynchronous encoding share the same `Prompt`.
+Use `TextPrompt{"hello"}` for raw text or `ChatPrompt{messages_json}` for
+serialized chat messages. Text uses its own encoding options. Chat applies
+the template before truncation and never adds extra special tokens.
+The HTTP embeddings endpoint continues to accept text only.
+
+Supply validated sampling settings for generation. Read events with `co_await stream.Next()`. Check the terminal even
 if no start was received. Use `stream.Cancel()` at any time, or
 `engine.Cancel(id)` after receiving the ID. Keep the loop running through
 terminal delivery, including after cancellation. Joining the workers cannot
-run the caller's pending continuations. For tokenization alone the engine
-also exposes `vocab_info()`, `EncodeAsync` and `Decode`.
+run the caller's pending continuations. Stopping the engine leaves the shared tokenizer service available.
+Its owner drains outstanding clients before stopping the service.
 
 ### 4.2 Internal token delivery
 
 Generation and embedding coroutines retain the same `SessionResources`
-object to keep the pool and backend alive while suspended.
+object to keep the service and backend alive while suspended.
 `request_stream.h` defines `StreamEvent` and
 aliases the generic delivery machinery — `EventStream`/
 `EventStreamProducer` in `inferx/core/event_stream.h` — into
@@ -362,7 +356,7 @@ success. HTTP usage includes prompt tokens only.
 | Backend unavailable | Unavailable | 503 |
 | Aborted request | Cancelled | 503 |
 | Full tokenizer queue | ResourceExhausted during encoding | 503 |
-| Tokenizer-only engine | FailedPrecondition | 404, route omitted |
+| No inference engine | Route omitted | 404, route omitted |
 
 `engine_embedding_test` checks terminal delivery, cancellation and ID
 allocation alongside generation. `EmbeddingHttpTest` compares responses
@@ -451,7 +445,7 @@ requests before invoking the failure hook. The hook only requests shutdown.
    before the worker can post its callback. The grace period bounds the
    time before cancellation, so total shutdown time can exceed it.
 4. Once the last guard is released, the frontend stops the listener and
-   joins the IO pool. `ServeApp` stops and joins the engine workers and
+   joins the IO pool. `ServeApp` stops and joins the tokenizer and engine workers and
    clears the failure hook before releasing the frontend. Destruction
    releases the backend and tokenizer pool in that order.
 
@@ -469,11 +463,10 @@ Status RunServe(const ServeConfig& config) {
 }
 ```
 
-`ServeApp::Create` validates the config and calls `Engine::Create` before
-building the routes and HTTP frontend. HTTP settings stay in the server.
-`BuildRoutes` checks `Engine::HasInference()` before registering text,
-chat and embedding endpoints. Tests can inject a pool with a null backend
-to exercise tokenization and system endpoints without a GPU.
+`ServeApp::Create` validates the config and creates a tokenizer service.
+It passes the same service to `Engine::Create` and the HTTP route builder.
+`BuildRoutes` registers text, chat and embedding endpoints only when an
+engine is present. Tokenization and system endpoints work independently.
 
 The engine failure hook requests a frontend drain from the engine thread.
 
@@ -484,21 +477,22 @@ engine_->SetFailureHook([this](Status status) {
 });
 ```
 
-`Run()` blocks in the frontend through the drain, then stops the engine
+`Run()` blocks in the frontend through the drain, then stops the engine and tokenizer service
 (`RequestStop` → `WaitStopped`) before the components unwind. The
-public header is pimpl-clean. `CreateForTest(config, engine)` validates the frontend
-settings and accepts an assembled engine. Tests exercise bind failures,
+public header is pimpl-clean. `CreateForTest(config, tokenizer, backend)` validates the frontend
+settings and accepts an optional inference backend. Tests exercise bind failures,
 concurrent shutdown, restart and the failure hook through this entry point.
 
 ## 11. Directory Structure / Dependency Direction
 
 ```
 include/inferx/tokenizer/
-  tokenizer_pool.h              // EncodeJob, EncodeAwaitable, TokenizerPool
+  prompt.h                      // Prompt, TextPrompt, ChatPrompt
+  tokenizer_service.h           // TokenizerService, EncodeAwaitable
   stream_detokenizer.h          // incremental text decoding
   vocab_info.h                  // vocabulary metadata
 include/inferx/engine/
-  engine.h                      // creation, tokenization and lifecycle
+  engine.h                      // creation, inference and lifecycle
   session_types.h               // generation and embedding input and output
   request_stream.h              // engine token events
   engine_core.h                 // submission and worker lifecycle
@@ -530,8 +524,9 @@ include/inferx/server/serve.h    // ServeConfig + RunServe declaration.
 ```
 
 ```
-http/ ──► Engine ──► TokenizerPool ──► Tokenizer
-             └────► EngineCore ──► Scheduler
+http/ ──► Engine ──► EngineCore ──► Scheduler
+  │         │
+  └─────────┴──────► TokenizerService ──► TokenizerPool ──► Tokenizer
 ```
 
 - `inferx::tokenizer` has no link dependency on the engine or server.

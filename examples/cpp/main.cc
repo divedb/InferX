@@ -15,7 +15,12 @@ int main(int argc, char** argv) {
   inferx::SchedulerConfig scheduler;
   scheduler.max_num_seqs = 2;
   scheduler.max_num_batched_tokens = 512;
-  auto engine = inferx::Engine::Create(model, cache, scheduler, {}, {}, 1, 8);
+  auto service = inferx::TokenizerService::Create(model, 1, 8);
+  if (!service.ok()) {
+    std::cerr << service.status() << '\n';
+    return 1;
+  }
+  auto engine = inferx::Engine::Create(model, cache, scheduler, {}, {}, *service);
   if (!engine.ok()) {
     std::cerr << engine.status() << '\n';
     return 1;

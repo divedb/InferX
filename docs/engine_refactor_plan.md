@@ -9,8 +9,8 @@ Step 0–10 已执行。见[重构基线](engine_refactor_baseline.md)与[全量
 ```text
 ServeApp
 ├── HttpServer + ServerState       路由、鉴权、限流、排空、JSON/SSE
+├── TokenizerService               HTTP 和 Engine 共用的分词与解码服务
 └── Engine                         输入校验、请求 ID、会话、取消、文本输出
-    ├── TokenizerPool              模板、编码、每个调用线程的解码器
     └── EngineCore                 命令队列、线程、停止、失败通知
         └── EngineLoop             单步执行与调度
             ├── Scheduler          Request 状态、调度预算、KV 资源决策
@@ -50,7 +50,7 @@ class Engine {
 StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 ```
 
-- **输入**。GenerationInput 先沿用 prompt、messages_json、chat_options、sampling，保持现有文本与聊天行为。OpenAI JSON 结构和默认值合并留在 HTTP。暂不新增预分词入口。
+- **输入**。GenerationInput、EmbeddingInput 和 EncodeAsync 共用 Prompt（TextPrompt 或 ChatPrompt）。GenerationInput 另带 sampling。OpenAI JSON 结构和默认值合并留在 HTTP。暂不新增预分词入口。
 - **所有权**。Engine 在编码和长度检查成功后分配唯一非零 ID，记录单调时钟的提交时刻，构造 Request。响应的 created 继续使用 Unix 秒。Request 经 SubmitCommand 移交 Scheduler，移动前保存 ID。提交方不保留引用或 token 视图。
 - **错误**。Generate 始终返回流。编码、长度检查、同步入队失败通过首个终态上报。入队成功后发 kStarted，随后零到多个 kTextDelta，最后一个 kTerminal。调度器异步拒绝可能发生在 kStarted 之后。HTTP 只在允许提交响应头时开始 SSE。
 - **取消**。调用方在拿到 ID 前也能通过流取消。提交后流取消、流析构和按 ID 取消汇入同一条命令路径。重复取消、未知 ID 和终态后的取消必须安全。
@@ -185,7 +185,7 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 
 **验证记录**（2026-12-12）
 
-- ServeApp 的测试入口直接接收 Engine。src/server 不再接触 EngineCore 或 TokenizerPool。文本、聊天、embedding 和分词接口通过 Engine 工作，分词与解码都参与排空。
+- ServeApp 的测试入口接收 TokenizerService 和可选的 EngineCore。文本、聊天和 embedding 接口通过 Engine 工作，分词与解码接口直接使用 TokenizerService，所有接口都参与排空。
 - Run 线程统一管理监听和关停。超过 drain_timeout 后，取消剩余会话并在连接所属线程关闭 SSE 连接。等待已接收的回调完成后再关闭 IO 池、停止引擎并清除故障回调。同步编码无法强制中断，总退出时间可能超过宽限期。
 - Release 构建及 21 项回归测试通过。覆盖端口占用、装配失败、真实分词池启动后后端初始化失败、启动前关停、并发关停与同端口重启、阻塞编码、embedding 取消和慢速 SSE 写入。engine_loop_test 连续通过 10 次，故障回调触发时已无活跃输出流。
 - Qwen3-0.6B 实测 5 次生成各完成 64 tokens，断连后 50 ms 采样时引擎活跃数和 HTTP 在途数均为 0，SIGTERM 触发排空并退出。
@@ -216,7 +216,7 @@ rg -n 'server/|cinatra|coro_io' include/inferx/{engine,tokenizer} src/{engine,to
 |---|---|
 | `inferx/engine/inference_service.h`、`InferenceService` 及其派生类 | 应用改用 `inferx/engine/engine.h` 的 `Engine::Generate` 和 `Engine::Embed`。底层 token 提交使用具体的 `EngineCore::Submit(Request, TaskPoster)`。 |
 | `EngineCore::AllocateId()` | 同一 Engine 的生成和 embedding 会话共享原子计数器。生成请求从 kStarted 读取 ID，embedding 从终态读取。拿到 ID 前可取消流，拿到后也可调用 `Engine::Cancel(id)`。 |
-| `Engine::CreateForTest` 的后端参数 | 传入 `std::unique_ptr<EngineCore>`，仅分词模式传入 `nullptr`。 |
+| `Engine::CreateForTest` 的后端参数 | 传入 `std::unique_ptr<EngineCore>`，仅分词模式直接使用 TokenizerService，无需创建 Engine。 |
 | 无参数的 `EngineCore::CreateForTest()`、手动触发故障的测试钩子和旧 fake | 测试链接 `inferx_test_core`，使用 `test::MakeCore()`。传入错误状态可让执行器失败，走引擎真实的终态与故障通知路径。 |
 
 以上变更涉及 C++ 源码和对象布局，外部调用方需要重新编译。HTTP 路由与响应格式保持不变。

@@ -11,13 +11,7 @@ namespace inferx {
 namespace {
 
 Status ValidateInput(const GenerationInput& input, TokenId max_id) {
-  if (input.prompt.empty() == input.messages_json.empty()) {
-    return InvalidArgumentError("provide exactly one of prompt and messages_json");
-  }
-  if (!input.messages_json.empty() && input.chat_options.continue_final_message &&
-      input.chat_options.add_generation_prompt) {
-    return InvalidArgumentError("cannot continue a message and add a generation prompt");
-  }
+  INFERX_RETURN_IF_ERROR(ValidatePrompt(input.prompt));
   const auto& sampling = input.sampling;
   INFERX_RETURN_IF_ERROR(sampling.Validate());
   for (TokenId id : sampling.stop_token_ids) {
@@ -44,9 +38,9 @@ void FailSession(EventStreamProducer<CompletionEvent>& producer,
 async_simple::coro::Lazy<void> RunSession(
     std::shared_ptr<SessionResources> deps, GenerationInput request,
     EventStreamProducer<CompletionEvent> producer, TaskPoster poster) {
-  if (!deps->core) {
+  if (deps->stopping.load()) {
     FailSession(producer, SessionFailurePhase::kEngine,
-                FailedPreconditionError("inference backend is unavailable"));
+                FailedPreconditionError("engine is stopping"));
     co_return;
   }
   if (!poster.post) {
@@ -60,17 +54,9 @@ async_simple::coro::Lazy<void> RunSession(
     co_return;
   }
 
-  // 1. Encode: chat renders the template (no special tokens), plain
-  //    prompts add them. Suspends until a pool worker finishes.
-  EncodeJob job;
-  if (!request.messages_json.empty()) {
-    job.messages_json = std::move(request.messages_json);
-    job.chat_options = std::move(request.chat_options);
-  } else {
-    job.text = std::move(request.prompt);
-  }
-  auto prompt_tokens = co_await deps->tokenizers->EncodeAsync(std::move(job),
-                                                             poster);
+  // 1. Encode.
+  auto prompt_tokens =
+      co_await deps->tokenizers->EncodeAsync(std::move(request.prompt), poster);
   if (producer.CancellationRequested()) {
     CompletionEvent aborted;
     aborted.kind = CompletionEvent::Kind::kTerminal;
@@ -118,13 +104,12 @@ async_simple::coro::Lazy<void> RunSession(
   const auto& [id, created, tokens] = *submitted;
 
   // A failed decoder must produce a terminal error before kStarted.
-  auto tokenizer = deps->tokenizers->DecodeTokenizerForCurrentThread();
-  if (!tokenizer.ok()) {
+  auto detok = deps->tokenizers->CreateStreamDetokenizer();
+  if (!detok.ok()) {
     tokens->Cancel();
-    FailSession(producer, SessionFailurePhase::kEngine, tokenizer.status());
+    FailSession(producer, SessionFailurePhase::kEngine, detok.status());
     co_return;
   }
-  StreamDetokenizer detok(std::move(*tokenizer));
 
   // The caller can now consume text deltas.
   CompletionEvent started;
@@ -141,7 +126,7 @@ async_simple::coro::Lazy<void> RunSession(
   while (auto engine_event = co_await tokens->Next()) {
     if (engine_event->terminal) {
       // A token limit can leave a partial UTF-8 character.
-      if (std::string tail = detok.Flush(); !tail.empty()) {
+      if (std::string tail = detok->Flush(); !tail.empty()) {
         CompletionEvent tail_delta;
         tail_delta.kind = CompletionEvent::Kind::kTextDelta;
         tail_delta.text_delta = std::move(tail);
@@ -166,7 +151,7 @@ async_simple::coro::Lazy<void> RunSession(
         static_cast<std::uint32_t>(engine_event->tokens.size());
     CompletionEvent delta;
     delta.kind = CompletionEvent::Kind::kTextDelta;
-    delta.text_delta = detok.Feed(engine_event->tokens);
+    delta.text_delta = detok->Feed(engine_event->tokens);
     producer.Push(std::move(delta));
   }
 }

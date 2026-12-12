@@ -20,7 +20,7 @@ using test::PausedSession;
 
 GenerationInput PlainPrompt(std::string prompt) {
   GenerationInput request;
-  request.prompt = std::move(prompt);
+  request.prompt = TextPrompt{std::move(prompt)};
   return request;
 }
 
@@ -211,15 +211,16 @@ TEST(EngineGenerationTest, ChatAndPlainTextUseDifferentSpecialTokenOptions) {
   auto engine = MakeEngine(test::MakeCore(), 8, tokenizer);
   auto plain = RunSession(*engine, PlainPrompt("ab"), &poster);
   GenerationInput input;
-  input.messages_json = R"([{"role":"user","content":"Hello"}])";
+  const std::string messages = R"([{"role":"user","content":"Hello"}])";
+  input.prompt = ChatPrompt{messages};
   auto chat = RunSession(*engine, input, &poster);
   EXPECT_TRUE(chat.got_started);
   EXPECT_NE(chat.request_id, plain.request_id);
   EXPECT_EQ(chat.text, "ab");
-  EXPECT_EQ(chat.terminal.prompt_tokens, input.messages_json.size() + 8);
+  EXPECT_EQ(chat.terminal.prompt_tokens, messages.size() + 8);
   auto& observed = tokenizer->observations();
   std::lock_guard lock(observed.mu);
-  EXPECT_EQ(observed.templates, std::vector<std::string>{input.messages_json});
+  EXPECT_EQ(observed.templates, std::vector<std::string>{messages});
   EXPECT_EQ(observed.add_special, (std::vector<bool>{true, false}));
 }
 
@@ -232,9 +233,14 @@ TEST(EngineGenerationTest, RejectsInvalidInputsBeforeSubmission) {
     EXPECT_EQ(result.terminal.error.code(), absl::StatusCode::kInvalidArgument);
   };
   reject({});
-  auto both = PlainPrompt("ab");
-  both.messages_json = "[]";
-  reject(both);
+  GenerationInput empty_chat;
+  empty_chat.prompt = ChatPrompt{};
+  reject(empty_chat);
+  GenerationInput conflicting;
+  ChatPrompt chat{"[]"};
+  chat.options.continue_final_message = true;
+  conflicting.prompt = std::move(chat);
+  reject(conflicting);
   auto invalid = PlainPrompt("ab");
   invalid.sampling.max_tokens = 0;
   reject(invalid);
@@ -265,9 +271,10 @@ TEST(EngineGenerationTest, SubmissionRefusalIsTheFirstAndOnlyEvent) {
   EXPECT_EQ(result.terminal.error.code(), absl::StatusCode::kResourceExhausted);
 }
 
-TEST(EngineGenerationTest, TokenizerOnlyFailsWithoutStarted) {
+TEST(EngineGenerationTest, StoppedEngineFailsWithoutStarted) {
   ManualPoster poster;
-  auto engine = MakeEngine(nullptr);
+  auto engine = MakeEngine();
+  engine->RequestStop();
   auto result = RunSession(*engine, PlainPrompt("ab"), &poster);
   EXPECT_FALSE(result.got_started);
   EXPECT_EQ(result.terminal.error.code(), absl::StatusCode::kFailedPrecondition);

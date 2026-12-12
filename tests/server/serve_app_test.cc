@@ -14,7 +14,7 @@
 #include "inferx/engine/engine.h"
 #include "inferx/engine/engine_core.h"
 #include "server/serve_app.h"
-#include "inferx/tokenizer/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_service.h"
 #include "ylt/coro_http/coro_http_client.hpp"
 
 // Assembly-level tests over ServeApp: component construction order,
@@ -38,15 +38,11 @@ ServeConfig TestConfig(std::uint16_t port) {
   return config;
 }
 
-std::unique_ptr<TokenizerPool> FakePool() {
-  auto pool = TokenizerPool::CreateForTest(
-      {std::make_shared<FakeTokenizer>()}, /*queue_limit=*/8);
-  if (!pool.ok()) return nullptr;
-  return std::move(*pool);
-}
-
-std::unique_ptr<Engine> FakeEngine(std::unique_ptr<EngineCore> core = nullptr) {
-  return Engine::CreateForTest(FakePool(), std::move(core)).value();
+std::shared_ptr<TokenizerService> FakeService() {
+  auto service = TokenizerService::CreateForTest(
+      std::make_shared<FakeTokenizer>(), /*queue_limit=*/8);
+  if (!service.ok()) return nullptr;
+  return std::move(*service);
 }
 
 void WaitReady(const std::string& base) {
@@ -62,13 +58,11 @@ void WaitReady(const std::string& base) {
 TEST(ServeAppTest, FailedAssemblyReleasesInjectedComponents) {
   auto tokenizer = std::make_shared<FakeTokenizer>();
   std::weak_ptr<Tokenizer> lifetime = tokenizer;
-  auto pool = TokenizerPool::CreateForTest({std::move(tokenizer)}, 8);
-  ASSERT_TRUE(pool.ok());
-  auto engine = Engine::CreateForTest(std::move(*pool), test::MakeCore());
-  ASSERT_TRUE(engine.ok());
+  auto service = TokenizerService::CreateForTest(std::move(tokenizer), 8);
+  ASSERT_TRUE(service.ok());
   auto config = TestConfig(kPort);
   config.server.io_threads = 0;
-  auto app = ServeApp::CreateForTest(config, std::move(*engine));
+  auto app = ServeApp::CreateForTest(config, std::move(*service), test::MakeCore());
   EXPECT_FALSE(app.ok());
   EXPECT_TRUE(lifetime.expired());
 }
@@ -90,20 +84,17 @@ TEST(ServeAppTest, ListenFailureStopsWorkersAndReturnsError) {
   asio::io_context context;
   asio::ip::tcp::acceptor occupied(
       context, {asio::ip::address_v4::loopback(), 0});
-  auto pool = FakePool();
-  auto* workers = pool.get();
-  auto engine = Engine::CreateForTest(std::move(pool), test::MakeCore());
-  ASSERT_TRUE(engine.ok());
+  auto service = FakeService();
   auto app = ServeApp::CreateForTest(TestConfig(occupied.local_endpoint().port()),
-                                     std::move(*engine));
+                                     service, test::MakeCore());
   ASSERT_TRUE(app.ok());
   EXPECT_FALSE((*app)->Run().ok());
-  EXPECT_EQ(workers->Submit({}).code(), absl::StatusCode::kFailedPrecondition);
+  EXPECT_EQ(service->Decode({}).status().code(), absl::StatusCode::kFailedPrecondition);
   (*app)->Shutdown();
 }
 
 TEST(ServeAppTest, ShutdownBeforeRunDoesNotStartListening) {
-  auto app = ServeApp::CreateForTest(TestConfig(kPort), FakeEngine());
+  auto app = ServeApp::CreateForTest(TestConfig(kPort), FakeService());
   ASSERT_TRUE(app.ok());
   (*app)->Shutdown();
   EXPECT_TRUE((*app)->Run().ok());
@@ -111,7 +102,7 @@ TEST(ServeAppTest, ShutdownBeforeRunDoesNotStartListening) {
 
 TEST(ServeAppTest, ConcurrentShutdownAllowsRestartOnSamePort) {
   for (int attempt = 0; attempt < 2; ++attempt) {
-    auto app = ServeApp::CreateForTest(TestConfig(kPort), FakeEngine());
+    auto app = ServeApp::CreateForTest(TestConfig(kPort), FakeService());
     ASSERT_TRUE(app.ok());
     Status status;
     std::thread run([&] { status = (*app)->Run(); });
@@ -129,7 +120,7 @@ TEST(ServeAppTest, ConcurrentShutdownAllowsRestartOnSamePort) {
 TEST(ServeAppTest, ServesWithoutEngineAndStopsGracefully) {
   const std::string base = "http://127.0.0.1:" +
                            std::to_string(static_cast<int>(kPort));
-  auto app = ServeApp::CreateForTest(TestConfig(kPort), FakeEngine());
+  auto app = ServeApp::CreateForTest(TestConfig(kPort), FakeService());
   ASSERT_TRUE(app.ok()) << app.status();
 
   Status run_status = OkStatus();
@@ -142,7 +133,7 @@ TEST(ServeAppTest, ServesWithoutEngineAndStopsGracefully) {
                             coro_http::req_content_type::json)
                 .status,
             404);
-  // …while the tokenize path serves through the injected pool.
+  // …while the tokenize path serves through the injected service.
   coro_http_client tokenize;
   EXPECT_EQ(tokenize.post(base + "/v1/tokenize", R"({"text":"ab"})",
                           coro_http::req_content_type::json)
@@ -159,7 +150,7 @@ TEST(ServeAppTest, EngineFailureHookDrainsTheFrontend) {
                            std::to_string(static_cast<int>(kPort + 1));
   auto engine = test::MakeCore(InternalError("simulated executor failure"));
   auto app = ServeApp::CreateForTest(TestConfig(kPort + 1),
-                                     FakeEngine(std::move(engine)));
+                                     FakeService(), std::move(engine));
   ASSERT_TRUE(app.ok()) << app.status();
 
   Status run_status = OkStatus();

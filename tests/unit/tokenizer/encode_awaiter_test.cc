@@ -4,6 +4,7 @@
 #include <coroutine>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -12,10 +13,54 @@
 
 #include "absl/synchronization/mutex.h"
 #include "fake_tokenizer.h"
-#include "inferx/tokenizer/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_service.h"
 
 namespace inferx {
 namespace {
+
+TEST(TokenizerServiceTest, RejectsInvalidConfiguration) {
+  EXPECT_FALSE(TokenizerService::Create({}, 0, 1).ok());
+  EXPECT_FALSE(TokenizerService::Create({}, 1, 0).ok());
+  EXPECT_FALSE(TokenizerService::CreateForTest(nullptr, 8).ok());
+}
+
+TEST(TokenizerServiceTest, DrainsAcceptedWorkAndRejectsNewJobs) {
+  auto tokenizer = std::make_shared<FakeTokenizer>();
+  tokenizer->SetEos(3);
+  auto created = TokenizerService::CreateForTest(tokenizer, 8);
+  ASSERT_TRUE(created.ok());
+  auto service = std::move(*created);
+  EXPECT_EQ(service->vocab_info().eos_token_id, 3);
+  EXPECT_EQ(service->vocab_info().model_max_len, 8192);
+
+  std::promise<std::function<void()>> ready;
+  TaskPoster poster;
+  poster.post = [&](auto resume) { ready.set_value(std::move(resume)); };
+  auto pending = service->EncodeAsync(TextPrompt{"ab"}, poster);
+  ASSERT_TRUE(pending.await_suspend(std::noop_coroutine()));
+  auto resume = ready.get_future().get();
+  resume();
+  auto ids = pending.await_resume();
+  ASSERT_TRUE(ids.ok());
+  EXPECT_EQ(*ids, (std::vector<TokenId>{97, 98}));
+  auto text = service->Decode(*ids);
+  ASSERT_TRUE(text.ok());
+  EXPECT_EQ(*text, "ab");
+
+  TaskPoster inline_poster;
+  inline_poster.post = [](auto resume) { resume(); };
+  auto accepted = service->EncodeAsync(TextPrompt{"ab"}, inline_poster);
+  ASSERT_TRUE(accepted.await_suspend(std::noop_coroutine()));
+  service->RequestStop();
+  service->RequestStop();
+  service->WaitStopped();
+  service->WaitStopped();
+  EXPECT_TRUE(accepted.await_resume().ok());
+  auto rejected = service->EncodeAsync({}, poster);
+  ASSERT_FALSE(rejected.await_suspend(std::noop_coroutine()));
+  EXPECT_FALSE(rejected.await_resume().ok());
+  EXPECT_FALSE(service->Decode(*ids).ok());
+}
 
 /// Thread-safe fake TaskPoster: collects posted functions; the test
 /// executes them explicitly, so resumption order is observable.
@@ -89,26 +134,23 @@ class MiniTask {
   std::coroutine_handle<promise_type> handle_;
 };
 
-MiniTask RunOne(TokenizerPool* pool, EncodeJob job, TaskPoster poster,
+MiniTask RunOne(TokenizerService* service, Prompt prompt, TaskPoster poster,
                 RunOutput* out) {
-  out->result = co_await pool->EncodeAsync(std::move(job),
+  out->result = co_await service->EncodeAsync(std::move(prompt),
                                            std::move(poster));
   out->done = true;
 }
 
 TEST(EncodeAwaiterTest, ResumesThroughPoster) {
   auto prompt = std::make_shared<FakeTokenizer>();
-  auto pool = TokenizerPool::CreateForTest({prompt}, /*queue_limit=*/8);
-  ASSERT_TRUE(pool.ok()) << pool.status();
+  auto service = TokenizerService::CreateForTest(prompt, /*queue_limit=*/8);
+  ASSERT_TRUE(service.ok()) << service.status();
 
   FakePoster poster;
   RunOutput out;
-  EncodeJob job;
-  job.text = "ab";
-  MiniTask run =
-      RunOne(pool->get(), std::move(job), poster.poster(), &out);
+  MiniTask run = RunOne(service->get(), TextPrompt{"ab"}, poster.poster(), &out);
 
-  // A pool worker completes the job and posts the resume; the test drives
+  // A service worker completes the job and posts the resume; the test drives
   // the fake loop until the coroutine finishes.
   for (int i = 0; i < 5000 && !out.done; ++i) {
     if (auto posted = poster.TryPop()) {
@@ -125,12 +167,12 @@ TEST(EncodeAwaiterTest, ResumesThroughPoster) {
 TEST(EncodeAwaiterTest, SyncFailureNeverSuspends) {
   auto prompt = std::make_shared<FakeTokenizer>();
   // queue_limit 0 rejects every submission synchronously.
-  auto pool = TokenizerPool::CreateForTest({prompt}, /*queue_limit=*/0);
-  ASSERT_TRUE(pool.ok()) << pool.status();
+  auto service = TokenizerService::CreateForTest(prompt, /*queue_limit=*/0);
+  ASSERT_TRUE(service.ok()) << service.status();
 
   FakePoster poster;
   RunOutput out;
-  MiniTask run = RunOne(pool->get(), EncodeJob{}, poster.poster(), &out);
+  MiniTask run = RunOne(service->get(), Prompt{}, poster.poster(), &out);
 
   // await_suspend returned false: the coroutine completed inline.
   EXPECT_TRUE(out.done);

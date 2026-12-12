@@ -19,9 +19,9 @@ void FailSession(EventStreamProducer<EmbeddingEvent>& producer,
 async_simple::coro::Lazy<void> RunSession(
     std::shared_ptr<SessionResources> deps, EmbeddingInput request,
     EventStreamProducer<EmbeddingEvent> producer, TaskPoster poster) {
-  if (!deps->core) {
+  if (deps->stopping.load()) {
     FailSession(producer, SessionFailurePhase::kEngine,
-                FailedPreconditionError("inference backend is unavailable"));
+                FailedPreconditionError("engine is stopping"));
     co_return;
   }
   if (!poster.post) {
@@ -31,10 +31,8 @@ async_simple::coro::Lazy<void> RunSession(
   }
 
   // 1. Encode.
-  EncodeJob job;
-  job.text = std::move(request.prompt);
-  auto prompt_tokens = co_await deps->tokenizers->EncodeAsync(std::move(job),
-                                                             poster);
+  auto prompt_tokens =
+      co_await deps->tokenizers->EncodeAsync(std::move(request.prompt), poster);
   if (producer.CancellationRequested()) {
     FailSession(producer, SessionFailurePhase::kEngine,
                 absl::CancelledError("embedding cancelled before submission"));

@@ -16,7 +16,8 @@ using test::ManualPoster;
 using test::MakeEngine;
 using test::PausedSession;
 
-EmbeddingEvent EmbedOnce(Engine& engine, EmbeddingInput input = {"ab"}) {
+EmbeddingEvent EmbedOnce(Engine& engine,
+                         EmbeddingInput input = {TextPrompt{"ab"}}) {
   ManualPoster poster;
   auto stream = engine.Embed(std::move(input), poster.poster());
   EXPECT_TRUE(poster.WaitReady(stream));
@@ -31,7 +32,7 @@ TEST(EngineEmbeddingTest, CancelBeforeSubmissionAndWhileQueued) {
     SCOPED_TRACE(early ? "before encode resumes" : "while queued");
     ManualPoster poster;
     PausedSession session;
-    auto stream = session.engine->Embed({"ab"}, poster.poster());
+    auto stream = session.engine->Embed({TextPrompt{"ab"}}, poster.poster());
     ASSERT_TRUE(poster.WaitForPost());
     if (early) stream.Cancel();
     poster.Drain();
@@ -67,6 +68,13 @@ TEST(EngineEmbeddingTest, ReturnsOnlyTheTerminalVectorAndPromptUsage) {
   EXPECT_GT(event.created, 0);
 }
 
+TEST(EngineEmbeddingTest, CountsRenderedChatPromptTokens) {
+  auto engine = MakeEngine(test::EmbeddingCore({0.25f}));
+  auto event = EmbedOnce(*engine, {ChatPrompt{"[]"}});
+  ASSERT_TRUE(event.error.ok()) << event.error;
+  EXPECT_EQ(event.prompt_tokens, 10u);  // FakeTokenizer encodes "PROMPT[[]]".
+}
+
 TEST(EngineEmbeddingTest, BackendErrorTakesPrecedenceOverMissingVector) {
   for (const auto& error : {OkStatus(), absl::UnavailableError("offline")}) {
     auto engine = MakeEngine(test::EmbeddingCore({}, error));
@@ -86,7 +94,7 @@ TEST(EngineEmbeddingTest, InvalidInputAndStoppedPoolSkipSubmission) {
   auto invalid = EmbedOnce(*engine, {});
   EXPECT_EQ(invalid.failure, SessionFailurePhase::kEncode);
   EXPECT_EQ(invalid.error.code(), absl::StatusCode::kInvalidArgument);
-  auto stream = engine->Embed({"ab"}, {});
+  auto stream = engine->Embed({TextPrompt{"ab"}}, {});
   ASSERT_TRUE(stream.Next().await_ready());
   EXPECT_EQ(stream.Next().await_resume()->error.code(),
             absl::StatusCode::kInvalidArgument);
@@ -98,8 +106,9 @@ TEST(EngineEmbeddingTest, InvalidInputAndStoppedPoolSkipSubmission) {
   EXPECT_EQ(session.submitted, 0u);
 }
 
-TEST(EngineEmbeddingTest, MissingBackendAndFullQueueAreDistinct) {
-  auto bare = MakeEngine(nullptr);
+TEST(EngineEmbeddingTest, StoppedEngineAndFullQueueAreDistinct) {
+  auto bare = MakeEngine();
+  bare->RequestStop();
   auto missing = EmbedOnce(*bare);
   EXPECT_EQ(missing.failure, SessionFailurePhase::kEngine);
   EXPECT_EQ(missing.error.code(), absl::StatusCode::kFailedPrecondition);
@@ -114,9 +123,9 @@ TEST(EngineEmbeddingTest, ConcurrentGenerationAndEmbeddingShareIdSequence) {
   ManualPoster generation_poster;
   ManualPoster embedding_poster;
   GenerationInput input;
-  input.prompt = "ab";
+  input.prompt = TextPrompt{"ab"};
   auto generation = engine->Generate(std::move(input), generation_poster.poster());
-  auto embedding = engine->Embed({"ab"}, embedding_poster.poster());
+  auto embedding = engine->Embed({TextPrompt{"ab"}}, embedding_poster.poster());
   ASSERT_TRUE(generation_poster.WaitForPost());
   ASSERT_TRUE(embedding_poster.WaitForPost());
   std::thread other([&] { embedding_poster.Drain(); });

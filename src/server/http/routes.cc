@@ -16,12 +16,11 @@ namespace cin = ::cinatra;
 
 Router BuildRoutes(const HandlerDeps& deps) {
   Router routes;
-  const VocabInfo vocab = deps.engine->vocab_info();
 
   // Tokenizer-only deployments leave the inference routes unregistered.
-  if (deps.engine->HasInference()) {
+  if (deps.engine) {
     CompletionSettings settings{deps.served_model_name,
-                                deps.default_sampling, vocab,
+                                deps.default_sampling, deps.tokenizer.vocab_info(),
                                 deps.default_completion_max_tokens};
 
     routes.Add(cin::http_method::POST, "/v1/chat/completions",
@@ -43,12 +42,11 @@ Router BuildRoutes(const HandlerDeps& deps) {
   // ---- POST /v1/... --------------------------------------------------
 
   routes.Add(cin::http_method::POST, "/v1/tokenize", /*require_auth=*/true,
-             std::make_unique<TokenizeHttpHandler>(deps.engine,
-                                                   deps.state));
+             std::make_unique<TokenizeHttpHandler>(deps.tokenizer, *deps.state));
 
   routes.Add(cin::http_method::POST, "/v1/detokenize",
              /*require_auth=*/true,
-             std::make_unique<DetokenizeHttpHandler>(*deps.engine, *deps.state));
+             std::make_unique<DetokenizeHttpHandler>(deps.tokenizer, *deps.state));
 
   // ---- GET -----------------------------------------------------------
 

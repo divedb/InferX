@@ -449,18 +449,21 @@ StatusOr<TokenizeRpc> ParseTokenizeRequest(std::string_view body) {
     return InvalidArgumentError(
         "'text' and 'messages' are mutually exclusive");
   }
-  if (has_text) {
-    INFERX_RETURN_IF_ERROR(ReadString(root, "text", &request.text));
+  bool add_special_tokens = true;
+  if (root.isMember("add_special_tokens")) {
+    INFERX_RETURN_IF_ERROR(
+        ReadBool(root, "add_special_tokens", &add_special_tokens));
   }
-  if (has_messages) {
+  if (has_text) {
+    TextPrompt text;
+    INFERX_RETURN_IF_ERROR(ReadString(root, "text", &text.text));
+    text.options.add_special_tokens = add_special_tokens;
+    request.prompt = std::move(text);
+  } else {
     if (!root["messages"].isArray()) {
       return InvalidArgumentError("field 'messages' must be an array");
     }
-    request.messages_json = DumpJson(root["messages"]);
-  }
-  if (root.isMember("add_special_tokens")) {
-    INFERX_RETURN_IF_ERROR(
-        ReadBool(root, "add_special_tokens", &request.add_special_tokens));
+    request.prompt = ChatPrompt{DumpJson(root["messages"])};
   }
   return request;
 }

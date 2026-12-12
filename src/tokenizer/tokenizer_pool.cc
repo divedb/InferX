@@ -1,4 +1,4 @@
-#include "inferx/tokenizer/tokenizer_pool.h"
+#include "tokenizer_pool.h"
 
 #include <utility>
 
@@ -77,10 +77,6 @@ void TokenizerPool::WaitStopped() {
   }
 }
 
-EncodeAwaitable TokenizerPool::EncodeAsync(EncodeJob job, TaskPoster poster) {
-  return EncodeAwaitable(this, std::move(job), std::move(poster));
-}
-
 Status TokenizerPool::Submit(EncodeJob job) {
   absl::MutexLock lock(mu_);
   return EnqueueLocked(std::move(job));
@@ -118,25 +114,24 @@ void TokenizerPool::WorkerLoop(std::shared_ptr<Tokenizer> tokenizer) {
 }
 
 void TokenizerPool::Process(EncodeJob& job, const Tokenizer& tokenizer) {
-  StatusOr<std::vector<TokenId>> result =
-      InvalidArgumentError("tokenizer job: empty payload");
-  if (!job.messages_json.empty()) {
-    // Chat completions: render the template, then encode WITHOUT adding
-    // special tokens — the template already carries them (tokenizer.h
-    // contract on ChatTemplateOptions).
-    auto prompt =
-        tokenizer.ApplyChatTemplate(job.messages_json, job.chat_options);
-    if (!prompt.ok()) {
-      job.on_done(std::move(prompt).status());
-      return;
-    }
-    EncodeOptions options = job.encode_options;
-    options.add_special_tokens = false;
-    result = tokenizer.Encode(*prompt, options);
-  } else if (!job.text.empty()) {
-    result = tokenizer.Encode(job.text, job.encode_options);
+  if (auto status = ValidatePrompt(job.prompt); !status.ok()) {
+    job.on_done(std::move(status));
+    return;
   }
-  job.on_done(std::move(result));
+  if (const auto* text = std::get_if<TextPrompt>(&job.prompt)) {
+    job.on_done(tokenizer.Encode(text->text, text->options));
+    return;
+  }
+
+  const auto& chat = std::get<ChatPrompt>(job.prompt);
+  auto rendered = tokenizer.ApplyChatTemplate(chat.messages_json, chat.options);
+  if (!rendered.ok()) {
+    job.on_done(std::move(rendered).status());
+    return;
+  }
+  auto options = chat.encode_options;
+  options.add_special_tokens = false;
+  job.on_done(tokenizer.Encode(*rendered, options));
 }
 
 StatusOr<std::shared_ptr<Tokenizer>>

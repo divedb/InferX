@@ -19,67 +19,42 @@ namespace {
 
 TEST(EngineTest, InvalidAssemblyFailsBeforeModelLoad) {
   EXPECT_FALSE(Engine::CreateForTest(nullptr, nullptr).ok());
-  EXPECT_FALSE(Engine::Create({}, {}, {}, {}, {}, 0, 1).ok());
-  EXPECT_FALSE(Engine::Create({}, {}, {}, {}, {}, 1, 0).ok());
+  EXPECT_FALSE(Engine::Create({}, {}, {}, {}, {}, nullptr).ok());
+  auto service = TokenizerService::CreateForTest(std::make_shared<FakeTokenizer>(), 1);
+  ASSERT_TRUE(service.ok());
+  EXPECT_FALSE(Engine::CreateForTest(*service, nullptr).ok());
 }
 
-TEST(EngineTest, TokenizerOnlyDrainsAcceptedWorkAndRejectsNewJobs) {
-  auto tokenizer = std::make_shared<FakeTokenizer>();
-  tokenizer->SetEos(3);
-  auto pool = TokenizerPool::CreateForTest({tokenizer}, 8);
-  ASSERT_TRUE(pool.ok());
-  auto created = Engine::CreateForTest(std::move(*pool), nullptr);
-  ASSERT_TRUE(created.ok()) << created.status();
-  auto engine = std::move(*created);
-  EXPECT_FALSE(engine->HasInference());
-  EXPECT_EQ(engine->vocab_info().eos_token_id, 3);
-  EXPECT_EQ(engine->vocab_info().model_max_len, 8192);
+TEST(EngineTest, StoppingInferenceLeavesSharedTokenizerAvailable) {
+  auto service = TokenizerService::CreateForTest(std::make_shared<FakeTokenizer>(), 8);
+  ASSERT_TRUE(service.ok());
+  auto engine = Engine::CreateForTest(*service, test::MakeCore());
+  ASSERT_TRUE(engine.ok());
+  engine->reset();
 
-  std::promise<std::function<void()>> ready;
-  TaskPoster poster;
-  poster.post = [&](auto resume) { ready.set_value(std::move(resume)); };
-  EncodeJob job;
-  job.text = "ab";
-  auto pending = engine->EncodeAsync(std::move(job), poster);
+  test::ManualPoster poster;
+  auto pending = (*service)->EncodeAsync(TextPrompt{"ab"}, poster.poster());
   ASSERT_TRUE(pending.await_suspend(std::noop_coroutine()));
-  auto resume = ready.get_future().get();
-  resume();
+  ASSERT_TRUE(poster.WaitForPost());
+  poster.Drain();
   auto ids = pending.await_resume();
   ASSERT_TRUE(ids.ok());
-  EXPECT_EQ(*ids, (std::vector<TokenId>{97, 98}));
-  auto text = engine->Decode(*ids);
-  ASSERT_TRUE(text.ok());
-  EXPECT_EQ(*text, "ab");
-
-  EncodeJob queued;
-  queued.text = "ab";
-  TaskPoster inline_poster;
-  inline_poster.post = [](auto resume) { resume(); };
-  auto accepted = engine->EncodeAsync(std::move(queued), inline_poster);
-  ASSERT_TRUE(accepted.await_suspend(std::noop_coroutine()));
-  engine->RequestStop();
-  engine->RequestStop();
-  engine->WaitStopped();
-  engine->WaitStopped();
-  EXPECT_TRUE(accepted.await_resume().ok());
-  auto rejected = engine->EncodeAsync({}, poster);
-  ASSERT_FALSE(rejected.await_suspend(std::noop_coroutine()));
-  EXPECT_FALSE(rejected.await_resume().ok());
-  EXPECT_FALSE(engine->Decode(*ids).ok());
+  auto decoded = (*service)->Decode(*ids);
+  ASSERT_TRUE(decoded.ok());
+  EXPECT_EQ(*decoded, "ab");
 }
 
 TEST(EngineTest, CoreSupportsInferenceAndForwardsFailure) {
-  auto pool = TokenizerPool::CreateForTest({std::make_shared<FakeTokenizer>()}, 1);
-  ASSERT_TRUE(pool.ok());
-  auto created = Engine::CreateForTest(std::move(*pool),
+  auto service = TokenizerService::CreateForTest(std::make_shared<FakeTokenizer>(), 1);
+  ASSERT_TRUE(service.ok());
+  auto created = Engine::CreateForTest(std::move(*service),
                                        test::MakeCore(InternalError("failure")));
   ASSERT_TRUE(created.ok());
   auto engine = std::move(*created);
-  EXPECT_TRUE(engine->HasInference());
   test::ManualPoster poster;
   Status failure;
   engine->SetFailureHook([&](Status s) { failure = std::move(s); });
-  auto stream = engine->Embed({"ab"}, poster.poster());
+  auto stream = engine->Embed({TextPrompt{"ab"}}, poster.poster());
   ASSERT_TRUE(poster.WaitReady(stream));
   auto terminal = stream.Next().await_resume();
   ASSERT_TRUE(terminal);
@@ -96,7 +71,7 @@ TEST(EngineTest, AllocatesUniqueNonzeroIdsAcrossConcurrentSessions) {
     tasks.push_back(std::async(std::launch::async, [&, i]() -> RequestId {
       test::ManualPoster poster;
       if (i % 2) {
-        auto stream = engine->Embed({"ab"}, poster.poster());
+        auto stream = engine->Embed({TextPrompt{"ab"}}, poster.poster());
         if (!poster.WaitReady(stream)) return 0;
         auto event = stream.Next().await_resume();
         if (!event) return 0;
@@ -104,7 +79,7 @@ TEST(EngineTest, AllocatesUniqueNonzeroIdsAcrossConcurrentSessions) {
         return event->request_id;
       }
       GenerationInput input;
-      input.prompt = "ab";
+      input.prompt = TextPrompt{"ab"};
       auto stream = engine->Generate(std::move(input), poster.poster());
       while (poster.WaitReady(stream)) {
         auto event = stream.Next().await_resume();
@@ -127,7 +102,7 @@ TEST(EngineTest, ExplicitCancelUsesTheStartedId) {
   test::PausedSession session;
   test::ManualPoster poster;
   GenerationInput input;
-  input.prompt = "ab";
+  input.prompt = TextPrompt{"ab"};
   auto stream = session.engine->Generate(std::move(input), poster.poster());
   ASSERT_TRUE(poster.WaitReady(stream));
   auto started = stream.Next().await_resume();
@@ -146,9 +121,9 @@ TEST(EngineTest, ExplicitCancelUsesTheStartedId) {
 
 TEST(EngineTest, CancelRacingWithSubmissionReachesTheCommandQueue) {
   EngineCommandQueue* queue;
-  auto pool = TokenizerPool::CreateForTest({std::make_shared<FakeTokenizer>()}, 1);
-  ASSERT_TRUE(pool.ok());
-  SessionResources resources(std::move(*pool), test::ManualCore(queue));
+  auto service = TokenizerService::CreateForTest(std::make_shared<FakeTokenizer>(), 1);
+  ASSERT_TRUE(service.ok());
+  SessionResources resources(std::move(*service), test::ManualCore(queue));
   EventStreamProducer<CompletionEvent> producer{TaskPoster{}};
   auto stream = producer.MakeStream();
   // Cancellation after the encode check but before the abort hook is installed.

@@ -4,11 +4,11 @@
 覆盖两条时序（流式与非流式）、引擎单步细节、背压与取消路径。
 代码位置标注在行内，便于对照。
 
-启动时，ServeApp 创建 Engine，由 Engine 管理 TokenizerPool 和 EngineCore。
-Engine::Generate 和 Engine::Embed 的协程持有这两个组件的共享引用，
+启动时，ServeApp 创建 TokenizerService，并将它注入 Engine 和 HTTP 分词接口。Engine 持有 EngineCore。
+Engine::Generate 和 Engine::Embed 的协程通过 SessionResources 保持分词服务和 EngineCore 存活，
 通过 SessionResources::Submit 统一分配请求 ID、提交 Request 和转发取消。
 Embedding 只输出一个终态，详见 [会话与 HTTP 映射](server_design.md#55-generation-and-embedding-sessions)。
-独立分词接口直接调用 Engine::EncodeAsync 和 Engine::Decode。
+独立分词接口直接调用 TokenizerService::EncodeAsync 和 TokenizerService::Decode。
 
 [独立 C++ 示例](../examples/cpp/generate.h)从 `Engine::Generate` 进入同一条链路。
 调用方提供 `TaskPoster::post`，在自己的事件循环上依次读取 `CompletionStream`。
@@ -23,7 +23,7 @@ sequenceDiagram
     participant C as Client
     participant H as HttpServer IO线程<br/>CompletionHttpHandler
     participant S as Engine::Generate<br/>(session协程)
-    participant T as TokenizerPool<br/>(worker线程)
+    participant T as TokenizerService<br/>(worker线程)
     participant Q as EngineCommandQueue
     participant E as EngineLoop线程<br/>Scheduler+ModelRunner
     participant P as RequestStream<br/>(EventStream)

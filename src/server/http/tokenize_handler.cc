@@ -9,15 +9,15 @@
 #include "http/task_poster.h"
 #include "server/server_state.h"
 #include "server/serving_types.h"
-#include "inferx/engine/engine.h"
+#include "inferx/tokenizer/tokenizer_service.h"
 
 namespace inferx::server::http {
 
 namespace cin = ::cinatra;
 
-TokenizeHttpHandler::TokenizeHttpHandler(Engine* engine,
-                                         ServerState* state)
-    : engine_(engine), state_(state) {}
+TokenizeHttpHandler::TokenizeHttpHandler(TokenizerService& tokenizer,
+                                         ServerState& state)
+    : tokenizer_(tokenizer), state_(state) {}
 
 async_simple::coro::Lazy<void> TokenizeHttpHandler::Handle(
     coro_http_request& request, coro_http_response& response) {
@@ -26,19 +26,15 @@ async_simple::coro::Lazy<void> TokenizeHttpHandler::Handle(
     SetError(response, cin::status_type::bad_request, rpc.status());
     co_return;
   }
-  ServerState::Guard guard(*state_, /*gated=*/false);
+  ServerState::Guard guard(state_, /*gated=*/false);
   if (!guard.admitted()) {
     SetOverloaded(response);
     co_return;
   }
 
-  EncodeJob job;
-  job.text = std::move(rpc->text);
-  job.messages_json = std::move(rpc->messages_json);
-  job.encode_options.add_special_tokens = rpc->add_special_tokens;
   TaskPoster poster = MakeTaskPoster(request.get_conn());
-  auto tokens = co_await engine_->EncodeAsync(std::move(job), poster);
-  if (state_->cancellation().stop_requested()) {
+  auto tokens = co_await tokenizer_.EncodeAsync(std::move(rpc->prompt), poster);
+  if (state_.cancellation().stop_requested()) {
     SetOverloaded(response);
     co_return;
   }

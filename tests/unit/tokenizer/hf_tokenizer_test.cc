@@ -13,7 +13,7 @@
 #include "inferx/core/status.h"
 #include "inferx/tokenizer/hf_tokenizer.h"
 #include "inferx/tokenizer/tokenizer.h"
-#include "inferx/tokenizer/tokenizer_pool.h"
+#include "tokenizer/tokenizer_pool.h"
 #include "inferx/tokenizer/tokenizer_resolver.h"
 
 namespace inferx {

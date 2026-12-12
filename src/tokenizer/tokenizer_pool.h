@@ -1,7 +1,6 @@
 #ifndef INFERX_TOKENIZER_TOKENIZER_POOL_H_
 #define INFERX_TOKENIZER_TOKENIZER_POOL_H_
 
-#include <coroutine>
 #include <cstddef>
 #include <deque>
 #include <functional>
@@ -15,22 +14,14 @@
 #include "absl/synchronization/mutex.h"
 #include "inferx/config/model_config.h"
 #include "inferx/core/status.h"
-#include "inferx/core/task_poster.h"
+#include "inferx/tokenizer/prompt.h"
 #include "inferx/tokenizer/tokenizer.h"
 #include "inferx/tokenizer/vocab_info.h"
 
 namespace inferx {
 
-class EncodeAwaitable;
-
-/// \brief One prompt-encoding job. Exactly one payload is populated:
-///        `messages_json` for chat completions (rendered through the chat
-///        template first), `text` for raw prompts.
 struct EncodeJob {
-  std::string text;                  ///< Raw prompt (completions).
-  std::string messages_json;         ///< Chat messages array, serialized.
-  ChatTemplateOptions chat_options;  ///< Template flags/tools/override.
-  EncodeOptions encode_options;      ///< Special-token handling.
+  Prompt prompt;
 
   /// \brief Called exactly once, ON A POOL WORKER THREAD, with the prompt
   ///        token ids. Callers must marshal back to their own execution
@@ -45,7 +36,7 @@ struct EncodeJob {
 /// instance loaded from the same directory, and decode-side instances are
 /// created lazily per calling thread and held until pool destruction.
 ///
-/// Prompt encoding goes through the bounded queue (Submit/EncodeAsync);
+/// Prompt encoding goes through the bounded queue (Submit);
 /// decode is synchronous on the calling thread via
 /// DecodeTokenizerForCurrentThread() because decode is fast and needs no
 /// queueing.
@@ -76,14 +67,6 @@ class TokenizerPool {
   ///        the queue is full, or
   ///        FailedPrecondition once the pool is being destroyed.
   Status Submit(EncodeJob job);  // Any thread.
-
-  /// \brief Coroutine facade over Submit. `co_await` suspends the calling
-  ///        coroutine; the pool worker completes the job and the caller is
-  ///        resumed on the event loop wrapped by \p poster.
-  ///
-  /// A synchronous Submit failure (queue full) resumes the caller
-  /// immediately without ever suspending.
-  EncodeAwaitable EncodeAsync(EncodeJob job, TaskPoster poster);
 
   /// \brief Decode-side tokenizer for the calling thread. Instances are
   ///        created lazily (one per thread) and cached; loading failures
@@ -124,44 +107,6 @@ class TokenizerPool {
       ABSL_GUARDED_BY(mu_);
   std::vector<std::thread> workers_;
 };
-
-/// EncodeAsync resumes on the caller's TaskPoster. Keep the suspended
-/// coroutine frame alive until the callback resumes it.
-class EncodeAwaitable {
- public:
-  EncodeAwaitable(TokenizerPool* pool, EncodeJob job, TaskPoster poster)
-      : pool_(pool), job_(std::move(job)), poster_(std::move(poster)) {}
-
-  EncodeAwaitable(const EncodeAwaitable&) = delete;
-  EncodeAwaitable& operator=(const EncodeAwaitable&) = delete;
-  EncodeAwaitable(EncodeAwaitable&&) = default;
-  EncodeAwaitable& operator=(EncodeAwaitable&&) = default;
-
-  bool await_ready() const noexcept { return false; }
-
-  bool await_suspend(std::coroutine_handle<> waiter);
-
-  StatusOr<std::vector<TokenId>> await_resume() { return std::move(result_); }
-
- private:
-  TokenizerPool* pool_;
-  EncodeJob job_;
-  TaskPoster poster_;
-  StatusOr<std::vector<TokenId>> result_{std::vector<TokenId>{}};
-};
-
-inline bool EncodeAwaitable::await_suspend(std::coroutine_handle<> waiter) {
-  job_.on_done = [this, waiter](StatusOr<std::vector<TokenId>> result) {
-    result_ = std::move(result);
-    poster_.post([waiter] { waiter.resume(); });
-  };
-  Status status = pool_->Submit(std::move(job_));
-  if (!status.ok()) {
-    result_ = status;
-    return false;  // Never suspended; resume synchronously.
-  }
-  return true;
-}
 
 }  // namespace inferx
 

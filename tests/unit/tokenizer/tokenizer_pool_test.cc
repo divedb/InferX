@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "fake_tokenizer.h"
-#include "inferx/tokenizer/tokenizer_pool.h"
+#include "tokenizer/tokenizer_pool.h"
 
 namespace inferx {
 namespace {
@@ -21,7 +21,7 @@ ResultPromise MakePromise() {
 
 EncodeJob TextJob(std::string text, ResultPromise promise) {
   EncodeJob job;
-  job.text = std::move(text);
+  job.prompt = TextPrompt{std::move(text)};
   job.on_done = [promise](StatusOr<std::vector<TokenId>> result) {
     promise->set_value(std::move(result));
   };
@@ -50,7 +50,7 @@ TEST(TokenizerPoolTest, ChatJobRendersTemplateWithoutSpecialTokens) {
   auto promise = MakePromise();
   auto future = promise->get_future();
   EncodeJob job;
-  job.messages_json = R"([{"role":"user","content":"hi"}])";
+  job.prompt = ChatPrompt{R"([{"role":"user","content":"hi"}])"};
   job.on_done = [promise](StatusOr<std::vector<TokenId>> result) {
     promise->set_value(std::move(result));
   };
@@ -80,7 +80,7 @@ TEST(TokenizerPoolTest, QueueBoundRejectsAndShutdownDrainsAcceptedJobs) {
 
   // Hold the only worker so the capacity check cannot race a dequeue.
   EncodeJob first;
-  first.text = "a";
+  first.prompt = TextPrompt{"a"};
   first.on_done = [&](auto result) {
     EXPECT_TRUE(result.ok());
     started.set_value();

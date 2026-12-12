@@ -151,11 +151,11 @@ async_simple::coro::Lazy<void> CompletionHttpHandler<Rpc>::Handle(
 
   GenerationInput completion;
   if constexpr (kIsChat) {
-    completion.messages_json = std::move(rpc->messages_json);
-    completion.chat_options.add_generation_prompt = true;
-    completion.chat_options.tools_json = std::move(rpc->tools_json);
+    ChatPrompt chat{std::move(rpc->messages_json)};
+    chat.options.tools_json = std::move(rpc->tools_json);
+    completion.prompt = std::move(chat);
   } else {
-    completion.prompt = std::move(rpc->prompt);
+    completion.prompt = TextPrompt{std::move(rpc->prompt)};
   }
   completion.sampling = std::move(params);
   const std::string model =

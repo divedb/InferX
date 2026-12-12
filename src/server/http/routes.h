@@ -10,6 +10,7 @@
 namespace inferx {
 
 class Engine;
+class TokenizerService;
 
 }  // namespace inferx
 
@@ -25,7 +26,10 @@ namespace inferx::server::http {
 ///        handlers: the collaborators each of them requires, gathered
 ///        by the composition root.
 struct HandlerDeps {
-  /// Required even for tokenizer-only deployments.
+  explicit HandlerDeps(TokenizerService& service) : tokenizer(service) {}
+
+  TokenizerService& tokenizer;
+  /// Omit inference routes when no engine is configured.
   Engine* engine = nullptr;
   /// Drain phase + in-flight accounting (must be non-null).
   ServerState* state = nullptr;

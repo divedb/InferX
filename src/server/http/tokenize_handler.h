@@ -8,7 +8,7 @@
 
 namespace inferx {
 
-class Engine;
+class TokenizerService;
 
 }  // namespace inferx
 
@@ -28,17 +28,17 @@ using cinatra::coro_http_response;
 ///        admission-limited).
 class TokenizeHttpHandler : public HttpHandler {
  public:
-  /// \param engine Provides prompt encoding (must be non-null).
+  /// \param tokenizer Provides prompt encoding (must be non-null).
   /// \param state      Drain coordination (must be non-null).
-  TokenizeHttpHandler(Engine* engine, ServerState* state);
+  TokenizeHttpHandler(TokenizerService& tokenizer, ServerState& state);
 
   async_simple::coro::Lazy<void> Handle(
       coro_http_request& request,
       coro_http_response& response) override;
 
  private:
-  Engine* engine_;
-  ServerState* state_;
+  TokenizerService& tokenizer_;
+  ServerState& state_;
 };
 
 }  // namespace inferx::server::http

@@ -9,7 +9,7 @@
 #include "inferx/core/status.h"
 #include "inferx/engine/request_types.h"
 #include "inferx/sampling/sampling_params.h"
-#include "inferx/tokenizer/tokenizer.h"
+#include "inferx/tokenizer/prompt.h"
 
 namespace inferx {
 
@@ -22,14 +22,7 @@ enum class SessionFailurePhase : std::uint8_t {
 };
 
 struct GenerationInput {
-  /// Raw prompt (text completions) — exactly one of prompt /
-  /// messages_json is populated.
-  std::string prompt;
-  /// Chat messages array, serialized (chat completions); rendered
-  /// through the chat template by the encode pool.
-  std::string messages_json;
-  /// Chat template flags/tools (chat requests only).
-  ChatTemplateOptions chat_options;
+  Prompt prompt;
   /// Assembled sampling parameters (defaults merged, validated).
   sampling::SamplingParams sampling;
 };
@@ -63,8 +56,7 @@ struct CompletionEvent {
 using CompletionStream = EventStream<CompletionEvent>;
 
 struct EmbeddingInput {
-  /// Raw prompt to embed.
-  std::string prompt;
+  Prompt prompt;
 };
 
 /// \brief The embedding session's single event: the terminal, carrying

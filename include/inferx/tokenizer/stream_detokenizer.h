@@ -20,8 +20,7 @@ namespace inferx {
 /// owned by one session's coroutine frame.
 class StreamDetokenizer {
  public:
-  /// \param tokenizer The decode-side tokenizer (the pool's
-  ///        DecodeTokenizerForCurrentThread instance).
+  /// The tokenizer must be safe to use on the session thread.
   explicit StreamDetokenizer(std::shared_ptr<Tokenizer> tokenizer);
 
   /// \brief Decodes `tokens` and returns newly completed text — ""

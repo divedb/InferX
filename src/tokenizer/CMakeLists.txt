@@ -15,6 +15,7 @@ inferx_add_library(
     tokenizer_metadata.cc
     tokenizer_resolver.cc
     tokenizer_pool.cc
+    tokenizer_service.cc
     stream_detokenizer.cc
   DEPS inferx::core absl::synchronization
   PRIVATE_DEPS inferx::minja nlohmann_json::nlohmann_json

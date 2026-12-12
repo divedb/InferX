@@ -9,6 +9,8 @@
 namespace inferx {
 
 class Engine;
+class EngineCore;
+class TokenizerService;
 
 }  // namespace inferx
 
@@ -31,10 +33,10 @@ class ServeApp {
   static StatusOr<std::unique_ptr<ServeApp>> Create(
       const ServeConfig& config);
 
-  /// Assemble the frontend over an injected engine, including tokenizer-only
-  /// engines that omit inference routes.
+  /// Without a backend only tokenizer and system routes are registered.
   static StatusOr<std::unique_ptr<ServeApp>> CreateForTest(
-      const ServeConfig& config, std::unique_ptr<Engine> engine);
+      const ServeConfig& config, std::shared_ptr<TokenizerService> tokenizer,
+      std::unique_ptr<EngineCore> backend = nullptr);
 
   ~ServeApp();
 
@@ -51,7 +53,8 @@ class ServeApp {
   void Shutdown();
 
  private:
-  ServeApp(const ServeConfig& config, std::unique_ptr<Engine> engine);
+  ServeApp(const ServeConfig& config, std::shared_ptr<TokenizerService> tokenizer,
+           std::unique_ptr<Engine> engine);
 
   class Impl;
   std::unique_ptr<Impl> impl_;

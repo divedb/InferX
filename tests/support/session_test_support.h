@@ -68,16 +68,16 @@ class ManualPoster {
 inline std::unique_ptr<Engine> MakeEngine(
     std::unique_ptr<EngineCore> core = MakeCore(), std::size_t limit = 8,
     std::shared_ptr<Tokenizer> tokenizer = std::make_shared<FakeTokenizer>()) {
-  auto pool = TokenizerPool::CreateForTest({std::move(tokenizer)}, limit);
-  return Engine::CreateForTest(std::move(pool).value(), std::move(core)).value();
+  auto service = TokenizerService::CreateForTest(std::move(tokenizer), limit);
+  return Engine::CreateForTest(std::move(service).value(), std::move(core)).value();
 }
 
 // No worker races these assertions: tests decide when to drain the queue.
 struct PausedSession {
   explicit PausedSession(std::size_t limit = 8) {
-    auto pool = TokenizerPool::CreateForTest({std::make_shared<FakeTokenizer>()}, limit);
-    tokenizers = pool->get();
-    engine = Engine::CreateForTest(std::move(*pool), ManualCore(queue)).value();
+    auto service = TokenizerService::CreateForTest(std::make_shared<FakeTokenizer>(), limit);
+    tokenizers = service->get();
+    engine = Engine::CreateForTest(std::move(*service), ManualCore(queue)).value();
   }
 
   void DrainCommands() {
@@ -94,7 +94,7 @@ struct PausedSession {
 
   std::unique_ptr<Engine> engine;
   EngineCommandQueue* queue;
-  TokenizerPool* tokenizers;
+  TokenizerService* tokenizers;
   RequestId submitted = 0;
   int max_tokens = 0;
   bool cancelled = false;

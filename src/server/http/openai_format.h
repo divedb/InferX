@@ -11,6 +11,7 @@
 #include "inferx/core/status.h"
 #include "inferx/sampling/sampling_params.h"
 #include "inferx/tokenizer/id.h"
+#include "inferx/tokenizer/prompt.h"
 #include "server/serving_types.h"
 
 namespace inferx::server::openai {
@@ -77,9 +78,7 @@ struct TextCompletionRpc {
 };
 
 struct TokenizeRpc {
-  std::string text;
-  std::string messages_json;
-  bool add_special_tokens = true;
+  Prompt prompt;
   std::string model;
 };
 

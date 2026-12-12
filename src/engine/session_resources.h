@@ -10,7 +10,7 @@
 
 #include "inferx/core/time.h"
 #include "inferx/engine/engine_core.h"
-#include "inferx/tokenizer/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_service.h"
 
 namespace inferx {
 
@@ -22,15 +22,16 @@ struct SubmittedRequest {
 
 /// Engine-owned state retained by each suspended session.
 struct SessionResources {
-  SessionResources(std::unique_ptr<TokenizerPool> pool,
+  SessionResources(std::shared_ptr<TokenizerService> service,
                    std::unique_ptr<EngineCore> backend)
-      : tokenizers(std::move(pool)),
+      : tokenizers(std::move(service)),
         core(std::move(backend)),
         vocab(tokenizers->vocab_info()) {}
 
-  std::unique_ptr<TokenizerPool> tokenizers;
+  std::shared_ptr<TokenizerService> tokenizers;
   std::unique_ptr<EngineCore> core;
   const VocabInfo vocab;
+  std::atomic<bool> stopping{false};
   std::once_flag joined;
   std::atomic<RequestId> next_id{1};
 

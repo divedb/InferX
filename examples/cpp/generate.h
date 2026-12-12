@@ -14,7 +14,7 @@ namespace inferx::example {
 inline async_simple::coro::Lazy<Status> Generate(
     Engine& engine, std::string prompt, TaskPoster poster, std::ostream& out) {
   GenerationInput input;
-  input.prompt = std::move(prompt);
+  input.prompt = TextPrompt{std::move(prompt)};
   input.sampling.temperature = 0;
   input.sampling.max_tokens = 32;
 

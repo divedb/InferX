@@ -5,14 +5,14 @@
 #include "http/openai_format.h"
 #include "http/respond.h"
 #include "server/serving_types.h"
-#include "inferx/engine/engine.h"
+#include "inferx/tokenizer/tokenizer_service.h"
 
 namespace inferx::server::http {
 
 namespace cin = ::cinatra;
 
-DetokenizeHttpHandler::DetokenizeHttpHandler(Engine& engine, ServerState& state)
-    : engine_(engine), state_(state) {}
+DetokenizeHttpHandler::DetokenizeHttpHandler(TokenizerService& tokenizer, ServerState& state)
+    : tokenizer_(tokenizer), state_(state) {}
 
 async_simple::coro::Lazy<void> DetokenizeHttpHandler::Handle(
     coro_http_request& request, coro_http_response& response) {
@@ -26,7 +26,7 @@ async_simple::coro::Lazy<void> DetokenizeHttpHandler::Handle(
     SetOverloaded(response);
     co_return;
   }
-  auto text = engine_.Decode(rpc->tokens);
+  auto text = tokenizer_.Decode(rpc->tokens);
   if (!text.ok()) {
     SetError(response, cin::status_type::internal_server_error, text.status());
     co_return;
