@@ -5,7 +5,7 @@
 HTTP handlers validate OpenAI requests, acquire an admission slot and
 render the response. The handler owns the slot until it finishes consuming
 the session and writing the response. Generation runs in
-`Engine::Generate`. Embedding still runs in `EmbeddingService`.
+`Engine::Generate`. Embedding runs in `Engine::Embed`.
 Both coroutines keep the request stream, counters and shared resources
 alive while suspended. `Engine` owns the tokenizer pool and the backend.
 `EngineCore` executes generation through the scheduler and model runner.
@@ -167,7 +167,7 @@ into their coroutine frames to retain the pool and backend while suspended.
 `request_stream.h` defines `StreamEvent` and
 aliases the generic delivery machinery — `EventStream`/
 `EventStreamProducer` in `inferx/core/event_stream.h` — into
-`RequestStream`. The caller constructs a move-only `Request` after encoding
+`RequestStream`. `SessionResources::Submit` constructs a move-only `Request` after encoding
 and transfers ownership to `InferenceService::Submit`.
 
 ```cpp
@@ -280,8 +280,8 @@ kTerminal → finish frames + [DONE] (streaming) / JSON (buffered)
 - `ChatCompletionsHttpHandler` / `TextCompletionsHttpHandler` — one
   class template (`CompletionHttpHandler<Rpc>`) plus a
   `CompletionSettings` value (served name, sampling defaults, vocab).
-- `EmbeddingHttpHandler` — the same shape over `EmbeddingService`: one
-  terminal event carrying the vector.
+- `EmbeddingHttpHandler` — calls `Engine::Embed` and renders its single
+  terminal event as a vector or an error.
 - `TokenizeHttpHandler` — the encode path without a session (ungated
   inflight slot: tracked for draining, not admission-limited).
 - `DetokenizeHttpHandler` — synchronous, per-thread decode instance.
@@ -330,7 +330,7 @@ no HTTP or coroutine library dependency.
 1. Validate the input choice, sampling parameters and token ID bounds.
    Render the chat template or encode plain text on the tokenizer pool.
 2. Check the prompt length plus output budget against the context limit.
-3. Allocate an ID from the same backend used by `EmbeddingService`.
+3. Allocate an ID from the same backend used by `Engine::Embed`.
    Move the prompt tokens and sampling parameters into a single `Request`
    and submit it to the backend.
 4. Connect stream cancellation to the backend stream. Resolve the decoder
@@ -344,7 +344,26 @@ Cancellation during encoding skips submission. If cancellation races
 with submission, installing the abort hook cancels the returned stream.
 The handler maps error phases to HTTP responses via `RespondSessionFailure`.
 `engine_generation_test` exercises this flow without the server or a GPU.
-`embedding_service_test` checks cancellation for the embedding coroutine.
+`Engine::Embed` in `src/engine/embedding.cc` returns an `EmbeddingStream`.
+It encodes a plain prompt and uses the same submission and cancellation
+path as generation. The current model backend still runs a generation
+request with `max_tokens = 1`. The session ignores token batches and
+emits one terminal event. It checks cancellation and backend errors
+before checking for an empty vector. Only a nonempty vector counts as
+success. HTTP usage includes prompt tokens only.
+
+| Outcome | Direct caller | HTTP |
+|---|---|---|
+| Nonempty vector | OK with vector and prompt count | 200 |
+| Missing vector on successful backend terminal | Unimplemented | 500 |
+| Backend unavailable | Unavailable | 503 |
+| Aborted request | Cancelled | 503 |
+| Full tokenizer queue | ResourceExhausted during encoding | 503 |
+| Tokenizer-only engine | FailedPrecondition | 404, route omitted |
+
+`engine_embedding_test` checks terminal delivery, cancellation and ID
+allocation alongside generation. `EmbeddingHttpTest` compares responses
+from direct and HTTP calls against the same injected backend.
 
 ---
 
@@ -498,12 +517,13 @@ include/inferx/engine/
   engine_core.h                 // in-process engine
 src/engine/
   generation.cc                 // Engine::Generate
+  embedding.cc                  // Engine::Embed
+  session_resources.h           // shared submission and cancellation
 src/server/
   serve.cc                      // RunServe
   serving_types.h               // HTTP formatting results and metadata
   server_state.h / .cc          // admission and drain
   serve_app.h / .cc             // assembly and lifecycle
-  embedding_service.h / .cc     // embedding session
   http/
     http_server.h / .cc          // pimpl frontend: transport + route
                                   //   registration (+ BearerAuthAspect)
@@ -570,7 +590,7 @@ dependency-direction rules) is final.
 | `Router` | route table + handler registry (owns `unique_ptr<HttpHandler>`); per-route auth flag | handler construction arguments |
 | `XxxHttpHandler` | one endpoint: validate, admit, start session, render events and handle failed writes | session internals, engine types |
 | `ServerState` | inflight count, `BeginDrain()`, RAII `Guard` | — |
-| `Engine::Generate` / `EmbeddingService` | encoding, submission, token delivery, detokenization and usage | HTTP/protocol types |
+| `Engine::Generate` / `Engine::Embed` | encoding, submission, token delivery, detokenization and usage | HTTP/protocol types |
 | `InferenceService` | the engine's client API (`include/inferx/engine`): `Submit`/`Cancel`/id minting; stats join with the engine integration | HTTP types |
 | `EngineCore` (implements `InferenceService`) | engine thread + Scheduler/ModelRunner loop; `RequestId → RequestStream` routing; Abort forwarding; backpressure; failure hook | HTTP/protocol formatting |
 | `TokenizerPool` | unchanged (§3) | — |
@@ -638,8 +658,8 @@ struct CompletionEvent {   // kStarted | kTextDelta | kTerminal
 class Engine {
  public:
   CompletionStream Generate(GenerationInput, TaskPoster);
+  EmbeddingStream Embed(EmbeddingInput, TaskPoster);
 };
-// EmbeddingService: the same shape for one-shot embedding sessions.
 
 // src/server/serve_app.h (landed, Step 4; also CreateForTest over
 // injected components for the assembly tests)

@@ -5,7 +5,9 @@
 代码位置标注在行内，便于对照。
 
 启动时，ServeApp 创建 Engine，由 Engine 管理 TokenizerPool 和 EngineCore。
-当前 Engine::Generate 和 EmbeddingService 的协程持有这两个组件的共享引用。
+Engine::Generate 和 Engine::Embed 的协程持有这两个组件的共享引用，
+通过 SessionResources::Submit 统一分配请求 ID、提交 Request 和转发取消。
+Embedding 只输出一个终态，详见 [会话与 HTTP 映射](server_design.md#55-generation-and-embedding-sessions)。
 独立分词接口直接调用 Engine::EncodeAsync 和 Engine::Decode。
 
 ## 1. 全景时序图

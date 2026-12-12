@@ -31,10 +31,3 @@ inferx_add_test(
   DEPS inferx::server inferx::yalantinglibs
   LABELS unit
 )
-
-inferx_add_test(
-  NAME embedding_service_test
-  SRCS embedding_service_test.cc
-  DEPS inferx::server
-  LABELS unit
-)

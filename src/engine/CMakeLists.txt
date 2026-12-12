@@ -11,6 +11,7 @@ inferx_add_library(
     input_batch.cc
     engine.cc
     generation.cc
+    embedding.cc
     engine_core.cc
     engine_loop.cc
     output_processor.cc

@@ -19,6 +19,14 @@ inferx_add_test(
 target_include_directories(inferx_engine_generation_test PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
 
 inferx_add_test(
+  NAME engine_embedding_test
+  SRCS engine_embedding_test.cc
+  DEPS inferx::engine
+  LABELS unit
+)
+target_include_directories(inferx_engine_embedding_test PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+
+inferx_add_test(
   NAME session_types_test
   SRCS session_types_test.cc
   DEPS inferx::engine

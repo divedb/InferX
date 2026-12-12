@@ -60,9 +60,7 @@ Engine::~Engine() {
   WaitStopped();
 }
 
-SessionResources SessionResources::From(const Engine& engine) {
-  return engine.impl_->resources;
-}
+SessionResources Engine::Resources() const { return impl_->resources; }
 
 bool Engine::HasInference() const { return impl_->resources.engine != nullptr; }
 

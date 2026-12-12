@@ -48,6 +48,10 @@ class Engine {
   /// single terminal event. Keep the poster running until the session ends.
   [[nodiscard]] CompletionStream Generate(GenerationInput input, TaskPoster poster);
 
+  /// Returns one terminal event. A backend without vector output reports
+  /// Unimplemented after submission. Keep the poster running until delivery.
+  [[nodiscard]] EmbeddingStream Embed(EmbeddingInput input, TaskPoster poster);
+
   void SetFailureHook(std::function<void(Status)> hook);
   /// Reject new work and let accepted encode jobs finish.
   void RequestStop();
@@ -55,7 +59,7 @@ class Engine {
   void WaitStopped();
 
  private:
-  friend struct SessionResources;
+  SessionResources Resources() const;
   Engine(std::unique_ptr<TokenizerPool> tokenizers,
          std::unique_ptr<InferenceService> backend);
   class Impl;

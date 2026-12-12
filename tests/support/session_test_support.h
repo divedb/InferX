@@ -64,6 +64,7 @@ class PausedEngine final : public InferenceService {
   StatusOr<RequestStream> Submit(Request request,
                                  TaskPoster poster) override {
     submitted = request.GetRequestId();
+    max_tokens = request.MaxNewTokens();
     if (on_submit) on_submit();
     producer = RequestStreamProducer(std::move(poster));
     producer.SetAbortHook([flag = cancelled] { *flag = true; });
@@ -76,6 +77,7 @@ class PausedEngine final : public InferenceService {
 
   std::function<void()> on_submit;
   RequestId submitted = 0;
+  int max_tokens = 0;
   std::shared_ptr<std::atomic<bool>> cancelled =
       std::make_shared<std::atomic<bool>>(false);
   RequestStreamProducer producer;

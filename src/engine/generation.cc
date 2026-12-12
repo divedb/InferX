@@ -1,11 +1,9 @@
 #include "inferx/engine/engine.h"
 
-#include <memory>
 #include <utility>
 
 #include "async_simple/coro/Lazy.h"
 #include "engine/session_resources.h"
-#include "inferx/core/time.h"
 #include "inferx/engine/request_stream.h"
 #include "inferx/tokenizer/stream_detokenizer.h"
 
@@ -110,20 +108,14 @@ async_simple::coro::Lazy<void> RunSession(
   }
 
   // 3. Submit to the engine.
-  const RequestId id = deps.engine->AllocateId();
-  const std::int64_t created = NowUnixSeconds();
-  auto submitted = deps.engine->Submit(
-      Request{id, std::move(*prompt_tokens), std::move(request.sampling)},
-      poster);
+  auto submitted = deps.Submit(std::move(*prompt_tokens),
+                               std::move(request.sampling), std::move(poster),
+                               producer);
   if (!submitted.ok()) {
-    FailSession(producer, SessionFailurePhase::kEngine,
-                submitted.status());
+    FailSession(producer, SessionFailurePhase::kEngine, submitted.status());
     co_return;
   }
-  auto tokens = std::make_shared<RequestStream>(std::move(*submitted));
-
-  // Also forwards cancellation that raced with Submit.
-  producer.SetAbortHook([tokens] { tokens->Cancel(); });
+  const auto& [id, created, tokens] = *submitted;
 
   // A failed decoder must produce a terminal error before kStarted.
   auto tokenizer = deps.tokenizers->DecodeTokenizerForCurrentThread();
@@ -184,7 +176,7 @@ async_simple::coro::Lazy<void> RunSession(
 CompletionStream Engine::Generate(GenerationInput input, TaskPoster poster) {
   EventStreamProducer<CompletionEvent> producer{poster};
   auto stream = producer.MakeStream();
-  RunSession(SessionResources::From(*this), std::move(input), producer,
+  RunSession(Resources(), std::move(input), producer,
              std::move(poster))
       .start([producer](async_simple::Try<void> result) mutable {
         if (result.hasError()) {

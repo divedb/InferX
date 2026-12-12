@@ -14,10 +14,10 @@ namespace inferx::server::http {
 namespace cin = ::cinatra;
 
 EmbeddingHttpHandler::EmbeddingHttpHandler(ServerState& state,
-                                           EmbeddingService service,
+                                           Engine& engine,
                                            std::string served_model_name)
     : state_(state),
-      service_(std::move(service)),
+      engine_(engine),
       served_model_name_(std::move(served_model_name)) {}
 
 async_simple::coro::Lazy<void> EmbeddingHttpHandler::Handle(
@@ -37,8 +37,7 @@ async_simple::coro::Lazy<void> EmbeddingHttpHandler::Handle(
   EmbeddingInput embedding;
   embedding.prompt = std::move(rpc->input);
   TaskPoster poster = MakeTaskPoster(request.get_conn());
-  EmbeddingStream stream = service_.StartSession(std::move(embedding),
-                                                 poster);
+  EmbeddingStream stream = engine_.Embed(std::move(embedding), poster);
 
   // The session's single event: the vector, or the mapped failure.
   auto event = co_await stream.Next();

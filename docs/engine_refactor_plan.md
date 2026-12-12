@@ -1,6 +1,6 @@
 # InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
 
-Step 0–6 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 7–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+Step 0–7 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 8–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
 
 ## 目标与边界
 
@@ -161,11 +161,17 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 
 ### Step 7 · 将 embedding 会话迁入 Engine::Embed
 
-- [ ] 将 embedding_service.cc 的会话逻辑移入 src/engine/embedding.cc，注册 engine_embedding_test。复用编码、ID、取消和关闭机制，保持 embedding 单个终态事件。
-- [ ] 先保持当前行为。现有实现提交 max_tokens = 1 的生成请求并在没有向量时返回错误。用 fake 分别覆盖有效向量、空向量和后端失败，记录当前 HTTP 映射。
-- [ ] 将删除占位生成、在无能力时提前返回 Unimplemented 作为独立后续变更。实施时校验错误优先级与请求计费，不在结构迁移时改变 API 行为。
+- [x] 将 embedding_service.cc 的会话逻辑移入 src/engine/embedding.cc，注册 engine_embedding_test。复用编码、ID、取消和关闭机制，保持 embedding 单个终态事件。
+- [x] 先保持当前行为。现有实现提交 max_tokens = 1 的生成请求并在没有向量时返回错误。用 fake 分别覆盖有效向量、空向量和后端失败，记录当前 HTTP 映射。
+- [x] 将删除占位生成、在无能力时提前返回 Unimplemented 作为独立后续变更。实施时校验错误优先级与请求计费，不在结构迁移时改变 API 行为。
 
-**验收**：HTTP 与直接调用对同一后端得到一致结果。空向量不被当作有效 embedding。完成与生成并发时 ID 唯一。
+**验收**：HTTP 与直接调用对同一后端得到一致结果。空向量不被当作有效 embedding。embedding 与生成并发时 ID 唯一。
+
+**验证记录**（2026-12-12）
+
+- Engine::Embed 和 Engine::Generate 共用 SessionResources::Submit。HTTP handler 直接调用 Engine，已移除 EmbeddingService。engine_embedding_test 不链接 server，覆盖单一终态、取消、队列满、停止、错误优先级和并发 ID。
+- Release 构建及 21 项回归测试通过。生成和 embedding 测试各连续通过 20 次。相同 fake 后端的直接调用与 HTTP 对照验证了非空向量（200）、空向量（Unimplemented → 500）和后端不可用（Unavailable → 503）。
+- Qwen3-0.6B 的 5 次生成各完成 64 tokens，断连后 50 ms 采样时引擎活跃数与 HTTP 在途数均为 0。实测 embedding 请求仍进入引擎，因缺少向量返回 HTTP 500。移除单 token 占位生成及提前拒绝无能力请求留作独立变更，届时检查错误优先级和计费。
 
 ### Step 8 · 切换 HTTP 装配并验证退出顺序
 
@@ -225,7 +231,7 @@ ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
 
 # Step 4–7：编码、解码、会话。新测试名在对应步骤注册
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
-  -R '^(session_types|hf_tokenizer|chat_template|stream_detokenizer|tokenizer_pool|encode_awaiter|embedding_service|engine_generation|engine_embedding)_test$'
+  -R '^(session_types|hf_tokenizer|chat_template|stream_detokenizer|tokenizer_pool|encode_awaiter|engine_generation|engine_embedding)_test$'
 
 # Step 2、8：需要允许进程监听本机回环地址
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \

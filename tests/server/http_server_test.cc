@@ -13,6 +13,7 @@
 
 #include "fake_engine.h"
 #include "fake_tokenizer.h"
+#include "session_test_support.h"
 #include "inferx/sampling/sampling_params.h"
 #include "server/http/http_server.h"
 #include "server/http/routes.h"
@@ -330,6 +331,61 @@ TEST_F(HttpServerTest, DrainRejectsNewSessionsAndTokenizeAfterValidation) {
   EXPECT_EQ(Post("/v1/tokenize", R"({"text":"ab"})").status, 503);
   EXPECT_EQ(state_->inflight(), 0u);
 }
+
+enum class EmbeddingResultCase { kVector, kEmpty, kError };
+
+class EmbeddingHttpTest : public HttpServerTest,
+                          public ::testing::WithParamInterface<EmbeddingResultCase> {
+ protected:
+  std::unique_ptr<FakeInferenceService> MakeEngine() override {
+    std::vector<float> vector;
+    Status error = OkStatus();
+    if (GetParam() == EmbeddingResultCase::kVector) vector = {0.25f, -0.5f};
+    if (GetParam() == EmbeddingResultCase::kError) {
+      error = absl::UnavailableError("backend unavailable");
+    }
+    return std::make_unique<FakeInferenceService>(
+        std::vector<TokenId>{97}, std::move(vector), std::move(error));
+  }
+};
+
+TEST_P(EmbeddingHttpTest, MatchesDirectEngineResult) {
+  test::ManualPoster poster;
+  auto stream = engine_->Embed({"ab"}, poster.poster());
+  ASSERT_TRUE(poster.WaitForPost());
+  poster.Drain();
+  ASSERT_TRUE(stream.Next().await_ready());
+  auto direct = stream.Next().await_resume();
+  ASSERT_TRUE(direct);
+  ASSERT_TRUE(stream.finished());
+
+  const auto response = Post("/v1/embeddings", R"({"input":"ab"})");
+  auto json = ParseJson(response.body);
+  if (GetParam() == EmbeddingResultCase::kVector) {
+    ASSERT_TRUE(direct->error.ok());
+    ASSERT_EQ(response.status, 200);
+    EXPECT_EQ(json["model"], "test-model");
+    EXPECT_EQ(json["usage"]["prompt_tokens"].asUInt(), direct->prompt_tokens);
+    EXPECT_EQ(json["usage"]["total_tokens"].asUInt(), direct->prompt_tokens);
+    const auto& vector = json["data"][0]["embedding"];
+    ASSERT_EQ(vector.size(), direct->embedding.size());
+    for (Json::ArrayIndex i = 0; i < vector.size(); ++i) {
+      EXPECT_FLOAT_EQ(vector[i].asFloat(), direct->embedding[i]);
+    }
+  } else {
+    const bool empty = GetParam() == EmbeddingResultCase::kEmpty;
+    EXPECT_EQ(direct->error.code(), empty ? absl::StatusCode::kUnimplemented
+                                         : absl::StatusCode::kUnavailable);
+    EXPECT_EQ(response.status, empty ? 500 : 503);
+    EXPECT_EQ(json["error"]["message"].asString(), direct->error.message());
+    EXPECT_EQ(json["error"]["type"], "server_error");
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Backend, EmbeddingHttpTest,
+                         ::testing::Values(EmbeddingResultCase::kVector,
+                                           EmbeddingResultCase::kEmpty,
+                                           EmbeddingResultCase::kError));
 
 class FullEncodeQueueTest : public HttpServerTest {
   std::size_t QueueLimit() const override { return 0; }

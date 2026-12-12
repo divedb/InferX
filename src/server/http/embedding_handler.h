@@ -8,7 +8,7 @@
 #include "ylt/coro_http/coro_http_server.hpp"
 
 #include "http_handler.h"
-#include "server/embedding_service.h"
+#include "inferx/engine/engine.h"
 #include "server/server_state.h"
 
 namespace inferx::server::http {
@@ -17,15 +17,15 @@ using cinatra::coro_http_request;
 using cinatra::coro_http_response;
 
 /// \brief POST /v1/embeddings — an HTTP adapter over
-///        EmbeddingService: parse the RPC, admit the session, render
+///        Engine::Embed: parse the RPC, admit the session, render
 ///        its single terminal event (docs/server_design.md §5.5).
 ///        Registered only when an inference service exists.
 class EmbeddingHttpHandler : public HttpHandler {
  public:
   /// \param state          HTTP admission and drain accounting.
-  /// \param service        The embedding session service.
+  /// \param engine         Runs the embedding session.
   /// \param served_model_name Reported when the request omits `model`.
-  EmbeddingHttpHandler(ServerState& state, EmbeddingService service,
+  EmbeddingHttpHandler(ServerState& state, Engine& engine,
                        std::string served_model_name);
 
   async_simple::coro::Lazy<void> Handle(
@@ -34,7 +34,7 @@ class EmbeddingHttpHandler : public HttpHandler {
 
  private:
   ServerState& state_;
-  EmbeddingService service_;
+  Engine& engine_;
   std::string served_model_name_;
 };
 

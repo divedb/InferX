@@ -1,11 +1,10 @@
-# Session implementations and HTTP handlers use async_simple privately.
+# HTTP handlers use async_simple privately.
 inferx_add_library(
   NAME server
   SRCS
     serve.cc
     server_state.cc
     serve_app.cc
-    embedding_service.cc
     http/openai_format.cc
     http/http_server.cc
     http/respond.cc

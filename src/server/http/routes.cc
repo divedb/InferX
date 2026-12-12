@@ -34,11 +34,10 @@ Router BuildRoutes(const HandlerDeps& deps) {
                std::make_unique<TextCompletionsHttpHandler>(
                    *deps.state, *deps.engine, settings));
 
-    EmbeddingService embedding_service{SessionResources::From(*deps.engine)};
     routes.Add(cin::http_method::POST, "/v1/embeddings",
                /*require_auth=*/true,
                std::make_unique<EmbeddingHttpHandler>(
-                   *deps.state, embedding_service, deps.served_model_name));
+                   *deps.state, *deps.engine, deps.served_model_name));
   }
 
   // ---- POST /v1/... --------------------------------------------------

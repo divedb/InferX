@@ -17,8 +17,12 @@ namespace inferx {
 class FakeInferenceService : public InferenceService {
  public:
   /// \param tokens The output tokens every submission emits.
-  explicit FakeInferenceService(std::vector<TokenId> tokens)
-      : tokens_(std::move(tokens)) {}
+  explicit FakeInferenceService(std::vector<TokenId> tokens,
+                                std::vector<float> embedding = {},
+                                Status error = OkStatus())
+      : tokens_(std::move(tokens)),
+        embedding_(std::move(embedding)),
+        error_(std::move(error)) {}
 
   RequestId AllocateId() override {
     return next_id_.fetch_add(1, std::memory_order_relaxed);
@@ -35,7 +39,9 @@ class FakeInferenceService : public InferenceService {
 
     StreamEvent terminal;
     terminal.terminal = true;
-    terminal.reason = FinishReason::kStopped;
+    terminal.reason = error_.ok() ? FinishReason::kStopped : FinishReason::kError;
+    terminal.embedding = embedding_;
+    terminal.error = error_;
     terminal.num_prompt_tokens = request.NumPromptTokens();
     producer.Push(std::move(terminal));
     return stream;
@@ -45,6 +51,8 @@ class FakeInferenceService : public InferenceService {
 
  private:
   std::vector<TokenId> tokens_;
+  std::vector<float> embedding_;
+  Status error_;
   std::atomic<RequestId> next_id_{1};
 };
 
