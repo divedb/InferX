@@ -17,7 +17,7 @@ namespace inferx::server {
 class TokenizerPool;
 
 /// \brief The serving application: the assembly root and lifecycle
-///        owner (docs/server_design.md §12.2).
+///        owner.
 ///
 /// Create builds the app in construction order — tokenizer pool,
 /// engine core, endpoint handlers with the route table, HTTP frontend —

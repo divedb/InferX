@@ -47,14 +47,6 @@ struct ServeConfig {
 
 /// \brief Runs the OpenAI-compatible HTTP server until shutdown.
 ///
-/// A thin wrapper over `ServeApp::Create` + `ServeApp::Run`
-/// (docs/server_design.md §10): the app validates the configuration,
-/// builds the components in construction order — tokenizer pool, engine
-/// core, endpoint handlers with the route table, HTTP frontend — wires
-/// the engine failure hook to the frontend drain, serves until a
-/// shutdown signal drains the frontend, and tears down in reverse
-/// order: bounded frontend stop, then engine shutdown.
-///
 /// \param config Resolved serving configuration (already environment-merged).
 /// \return       OK after a complete drain and engine shutdown, or the
 ///               first configuration or fatal error. An error from the

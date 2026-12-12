@@ -18,9 +18,6 @@ Status ServeConfig::Validate() const {
 }
 
 Status RunServe(const ServeConfig& config) {
-  // The assembly lives in ServeApp (docs/server_design.md §10):
-  // validation, construction order, the engine failure hook, and
-  // reverse teardown.
   INFERX_ASSIGN_OR_RETURN(auto app, server::ServeApp::Create(config));
   return app->Run();
 }
