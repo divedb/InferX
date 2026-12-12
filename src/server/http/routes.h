@@ -10,12 +10,12 @@
 namespace inferx {
 
 class InferenceService;
+class TokenizerPool;
 
 }  // namespace inferx
 
 namespace inferx::server {
 
-class TokenizerPool;
 class ServerState;
 
 }  // namespace inferx::server

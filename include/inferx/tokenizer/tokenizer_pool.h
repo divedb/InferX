@@ -1,5 +1,5 @@
-#ifndef INFERX_SERVER_TOKENIZER_POOL_H_
-#define INFERX_SERVER_TOKENIZER_POOL_H_
+#ifndef INFERX_TOKENIZER_TOKENIZER_POOL_H_
+#define INFERX_TOKENIZER_TOKENIZER_POOL_H_
 
 #include <coroutine>
 #include <cstddef>
@@ -8,6 +8,8 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "absl/synchronization/mutex.h"
@@ -15,11 +17,11 @@
 #include "inferx/core/status.h"
 #include "inferx/core/task_poster.h"
 #include "inferx/tokenizer/tokenizer.h"
-#include "server/serving_types.h"
+#include "inferx/tokenizer/vocab_info.h"
 
-namespace inferx::server {
+namespace inferx {
 
-class TokenizerPool;
+class EncodeAwaitable;
 
 /// \brief One prompt-encoding job. Exactly one payload is populated:
 ///        `messages_json` for chat completions (rendered through the chat
@@ -36,19 +38,17 @@ struct EncodeJob {
   std::function<void(StatusOr<std::vector<TokenId>>)> on_done;
 };
 
-/// \brief Bounded prompt-tokenization pool (docs/server_design.md §5).
+/// \brief Bounded prompt-tokenization pool (docs/server_design.md §3).
 ///
 /// Tokenizer instances are single-thread per instance (the Rust handle
 /// keeps mutable per-call state), so each prompt worker owns a private
 /// instance loaded from the same directory, and decode-side instances are
-/// created lazily per calling thread.
+/// created lazily per calling thread and held until pool destruction.
 ///
 /// Prompt encoding goes through the bounded queue (Submit/EncodeAsync);
 /// decode is synchronous on the calling thread via
 /// DecodeTokenizerForCurrentThread() because decode is fast and needs no
 /// queueing.
-class EncodeAwaitable;
-
 class TokenizerPool {
  public:
   /// \brief Loads `workers` tokenizer instances from
@@ -70,7 +70,7 @@ class TokenizerPool {
   TokenizerPool& operator=(const TokenizerPool&) = delete;
 
   /// \brief Enqueues a job. Returns ResourceExhausted synchronously when
-  ///        the queue is full (mapped to 503 by the handler), or
+  ///        the queue is full, or
   ///        FailedPrecondition once the pool is being destroyed.
   Status Submit(EncodeJob job);  // Any thread.
 
@@ -116,18 +116,14 @@ class TokenizerPool {
   /// a fresh HFTokenizer, on the CreateForTest() path it hands out the
   /// shared test instance.
   std::function<StatusOr<std::shared_ptr<Tokenizer>>()> decode_factory_;
+  // Keep decoders alive across sequential sessions on each calling thread.
+  std::unordered_map<std::thread::id, std::shared_ptr<Tokenizer>> decoders_
+      ABSL_GUARDED_BY(mu_);
   std::vector<std::thread> workers_;
 };
 
-/// \brief The awaitable returned by TokenizerPool::EncodeAsync — the only
-///        coroutine bridge in the serving stack.
-///
-/// await_suspend submits the job with a completion callback that stores
-/// the result and re-pins the caller to the event loop wrapped by the
-/// TaskPoster before resuming. The awaitable lives in the caller's
-/// coroutine frame, which stays alive while suspended (Drogon keeps
-/// handler coroutines alive until completion), so the worker-thread
-/// callback may safely capture `this`.
+/// EncodeAsync resumes on the caller's TaskPoster. Keep the suspended
+/// coroutine frame alive until the callback resumes it.
 class EncodeAwaitable {
  public:
   EncodeAwaitable(TokenizerPool* pool, EncodeJob job, TaskPoster poster)
@@ -135,7 +131,6 @@ class EncodeAwaitable {
 
   EncodeAwaitable(const EncodeAwaitable&) = delete;
   EncodeAwaitable& operator=(const EncodeAwaitable&) = delete;
-  // async_simple's awaiter wrapper moves the awaiter by value.
   EncodeAwaitable(EncodeAwaitable&&) = default;
   EncodeAwaitable& operator=(EncodeAwaitable&&) = default;
 
@@ -165,6 +160,6 @@ inline bool EncodeAwaitable::await_suspend(std::coroutine_handle<> waiter) {
   return true;
 }
 
-}  // namespace inferx::server
+}  // namespace inferx
 
-#endif  // INFERX_SERVER_TOKENIZER_POOL_H_
+#endif  // INFERX_TOKENIZER_TOKENIZER_POOL_H_

@@ -1,12 +1,4 @@
-# inferx_server -- the serving stack (docs/server_design.md).
-#
-# The framework-free core (tokenizer pool, serving state, serving
-# types, assembly root) lives in plain sources; only src/server/http/
-# touches yalantinglibs/coro_http (cinatra/coro_io/async_simple), which
-# is a header-only PRIVATE dependency, so no public header includes
-# framework types. The engine-facing boundary (InferenceService,
-# RequestStream, EngineCore) lives in the engine library
-# (include/inferx/engine, src/engine/engine_core.cc).
+# Session implementations and HTTP handlers use async_simple privately.
 inferx_add_library(
   NAME server
   SRCS
@@ -15,8 +7,6 @@ inferx_add_library(
     serve_app.cc
     completion_service.cc
     embedding_service.cc
-    stream_detokenizer.cc
-    tokenizer_pool.cc
     http/openai_format.cc
     http/http_server.cc
     http/respond.cc
@@ -45,3 +35,4 @@ inferx_add_library(
 # Dependency direction: the engine never links the serving stack.
 inferx_assert_not_linked(FROM inferx_engine FORBIDDEN inferx_server)
 inferx_assert_not_linked(FROM inferx_tokenizer FORBIDDEN inferx_server)
+inferx_assert_not_linked(FROM inferx_tokenizer FORBIDDEN inferx_engine)

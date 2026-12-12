@@ -3,6 +3,13 @@
 include_directories(${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests/unit/models)
 
 inferx_add_test(
+  NAME session_types_test
+  SRCS session_types_test.cc
+  DEPS inferx::engine
+  LABELS unit
+)
+
+inferx_add_test(
   NAME request_test
   SRCS request_test.cc
   DEPS inferx::engine

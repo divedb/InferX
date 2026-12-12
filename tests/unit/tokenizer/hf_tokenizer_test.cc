@@ -2,6 +2,8 @@
 // and the qwen3_chat fixture (real ChatML tokenizer_config with a chat
 // template and special tokens). Covers load errors, encode/decode
 // semantics, metadata tables, conversions, and truncation behavior.
+#include <future>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,6 +13,7 @@
 #include "inferx/core/status.h"
 #include "inferx/tokenizer/hf_tokenizer.h"
 #include "inferx/tokenizer/tokenizer.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 #include "inferx/tokenizer/tokenizer_resolver.h"
 
 namespace inferx {
@@ -33,6 +36,32 @@ TokenId TokenToIdOrDie(const Tokenizer& tokenizer, const std::string& token) {
     return -1;
   }
   return ids->front();
+}
+
+TEST(HFTokenizerTest, PoolRetainsOneDecoderPerThreadUntilDestruction) {
+  ModelConfig model;
+  model.tokenizer_dir = kTinyDir;
+  auto pool = TokenizerPool::Create(model, /*workers=*/1, /*queue_limit=*/4);
+  ASSERT_TRUE(pool.ok()) << pool.status();
+  std::weak_ptr<Tokenizer> cached;
+  {
+    auto first = (*pool)->DecodeTokenizerForCurrentThread();
+    ASSERT_TRUE(first.ok()) << first.status();
+    cached = *first;
+  }
+  ASSERT_FALSE(cached.expired());
+  {
+    auto again = (*pool)->DecodeTokenizerForCurrentThread();
+    ASSERT_TRUE(again.ok()) << again.status();
+    EXPECT_EQ(*again, cached.lock());
+    auto other = std::async(std::launch::async, [&] {
+      return (*pool)->DecodeTokenizerForCurrentThread();
+    }).get();
+    ASSERT_TRUE(other.ok()) << other.status();
+    EXPECT_NE(*again, *other);
+  }
+  pool->reset();
+  EXPECT_TRUE(cached.expired());
 }
 
 TEST(HFTokenizerTest, LoadsAndReportsVocabularySizes) {

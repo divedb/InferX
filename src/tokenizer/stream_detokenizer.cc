@@ -1,9 +1,10 @@
-#include "server/stream_detokenizer.h"
+#include "inferx/tokenizer/stream_detokenizer.h"
 
 #include <cstddef>
+#include <string_view>
 #include <utility>
 
-namespace inferx::server {
+namespace inferx {
 namespace {
 
 /// \brief Length of the longest prefix of `bytes` that ends on a
@@ -50,4 +51,4 @@ std::string StreamDetokenizer::Flush() {
   return std::exchange(pending_, std::string{});
 }
 
-}  // namespace inferx::server
+}  // namespace inferx

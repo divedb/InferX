@@ -1,12 +1,10 @@
-#include "server/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 
-#include <unordered_map>
 #include <utility>
 
-#include "inferx/core/logging.h"
 #include "inferx/tokenizer/hf_tokenizer.h"
 
-namespace inferx::server {
+namespace inferx {
 
 StatusOr<std::unique_ptr<TokenizerPool>> TokenizerPool::Create(
     const ModelConfig& model, std::size_t workers, std::size_t queue_limit) {
@@ -137,18 +135,19 @@ void TokenizerPool::Process(EncodeJob& job, const Tokenizer& tokenizer) {
 
 StatusOr<std::shared_ptr<Tokenizer>>
 TokenizerPool::DecodeTokenizerForCurrentThread() {
-  // One lazy instance per (thread, pool). weak_ptr values keep the map
-  // from pinning tokenizers of destroyed pools; the atomic lock() is
-  // negligible next to a decode call.
-  static thread_local std::unordered_map<
-      const TokenizerPool*, std::weak_ptr<Tokenizer>>
-      cache;
-  auto& slot = cache[this];
-  if (auto cached = slot.lock()) {
-    return cached;
+  const auto thread = std::this_thread::get_id();
+  {
+    absl::MutexLock lock(mu_);
+    if (auto it = decoders_.find(thread); it != decoders_.end()) {
+      return it->second;
+    }
   }
+  // Loading may read the model files. Keep the encode queue available.
   INFERX_ASSIGN_OR_RETURN(auto instance, decode_factory_());
-  slot = instance;
+  {
+    absl::MutexLock lock(mu_);
+    decoders_.emplace(thread, instance);
+  }
   return instance;
 }
 
@@ -160,4 +159,4 @@ VocabInfo TokenizerPool::vocab_info() const {
   return vocab;
 }
 
-}  // namespace inferx::server
+}  // namespace inferx

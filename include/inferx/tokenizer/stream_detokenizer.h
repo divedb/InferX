@@ -1,5 +1,5 @@
-#ifndef INFERX_SERVER_STREAM_DETOKENIZER_H_
-#define INFERX_SERVER_STREAM_DETOKENIZER_H_
+#ifndef INFERX_TOKENIZER_STREAM_DETOKENIZER_H_
+#define INFERX_TOKENIZER_STREAM_DETOKENIZER_H_
 
 #include <memory>
 #include <span>
@@ -8,7 +8,7 @@
 #include "inferx/tokenizer/id.h"
 #include "inferx/tokenizer/tokenizer.h"
 
-namespace inferx::server {
+namespace inferx {
 
 /// \brief Incremental detokenizer for streaming output
 ///        (docs/design_review.md §5.6): each Feed decodes one engine
@@ -38,6 +38,6 @@ class StreamDetokenizer {
   std::string pending_;
 };
 
-}  // namespace inferx::server
+}  // namespace inferx
 
-#endif  // INFERX_SERVER_STREAM_DETOKENIZER_H_
+#endif  // INFERX_TOKENIZER_STREAM_DETOKENIZER_H_

@@ -1,4 +1,4 @@
-#include "server/stream_detokenizer.h"
+#include "inferx/tokenizer/stream_detokenizer.h"
 
 #include <initializer_list>
 #include <memory>
@@ -9,7 +9,7 @@
 
 #include "fake_tokenizer.h"
 
-namespace inferx::server {
+namespace inferx {
 namespace {
 
 StreamDetokenizer MakeDetokenizer(std::vector<std::string> pieces) {
@@ -79,6 +79,14 @@ TEST(StreamDetokenizerTest, MalformedBytesPassThroughWithoutLatching) {
   EXPECT_EQ(detok.Flush(), "");
 }
 
+TEST(StreamDetokenizerTest, FlushEmitsIncompleteUtf8TailExactlyOnce) {
+  const std::string tail("\xe4\xb8", 2);
+  auto detok = MakeDetokenizer({"a", tail});
+  EXPECT_EQ(Feed(detok, {0, 1}), "a");
+  EXPECT_EQ(detok.Flush(), tail);
+  EXPECT_TRUE(detok.Flush().empty());
+}
+
 TEST(StreamDetokenizerTest, FlushAfterCompleteEmissionIsEmpty) {
   auto detok = MakeDetokenizer({"hi", " there"});
   EXPECT_EQ(Feed(detok, {0, 1}), "hi there");
@@ -86,4 +94,4 @@ TEST(StreamDetokenizerTest, FlushAfterCompleteEmissionIsEmpty) {
 }
 
 }  // namespace
-}  // namespace inferx::server
+}  // namespace inferx

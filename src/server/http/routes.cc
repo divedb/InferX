@@ -9,7 +9,7 @@
 #include "http/system_handler.h"
 #include "http/tokenize_handler.h"
 #include "server/serving_types.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 
 namespace inferx::server::http {
 

@@ -1,5 +1,5 @@
-#ifndef INFERX_TESTS_SERVER_FAKE_TOKENIZER_H_
-#define INFERX_TESTS_SERVER_FAKE_TOKENIZER_H_
+#ifndef INFERX_TESTS_SUPPORT_FAKE_TOKENIZER_H_
+#define INFERX_TESTS_SUPPORT_FAKE_TOKENIZER_H_
 
 #include <mutex>
 #include <string>
@@ -8,7 +8,7 @@
 
 #include "inferx/tokenizer/tokenizer.h"
 
-namespace inferx::server {
+namespace inferx {
 
 /// \brief Deterministic Tokenizer for unit tests: ids map to fixed pieces;
 /// Decode concatenates them. Records chat-template calls and encode
@@ -144,6 +144,6 @@ class FakeTokenizer final : public Tokenizer {
   mutable Observations observations_;
 };
 
-}  // namespace inferx::server
+}  // namespace inferx
 
-#endif  // INFERX_TESTS_SERVER_FAKE_TOKENIZER_H_
+#endif  // INFERX_TESTS_SUPPORT_FAKE_TOKENIZER_H_

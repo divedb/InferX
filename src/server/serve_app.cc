@@ -8,7 +8,7 @@
 #include "server/http/http_server.h"
 #include "server/http/routes.h"
 #include "server/server_state.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 
 namespace inferx::server {
 

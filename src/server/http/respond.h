@@ -5,7 +5,7 @@
 #include <utility>
 
 #include "inferx/core/status.h"
-#include "server/serving_types.h"
+#include "inferx/engine/session_types.h"
 #include "ylt/coro_http/coro_http_server.hpp"
 
 namespace inferx::server::http {

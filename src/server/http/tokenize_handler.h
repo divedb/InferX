@@ -6,9 +6,14 @@
 
 #include "http_handler.h"
 
-namespace inferx::server {
+namespace inferx {
 
 class TokenizerPool;
+
+}  // namespace inferx
+
+namespace inferx::server {
+
 class ServerState;
 
 }  // namespace inferx::server

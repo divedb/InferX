@@ -3,7 +3,7 @@
 #include "http/openai_format.h"
 #include "http/respond.h"
 #include "server/serving_types.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 
 namespace inferx::server::http {
 

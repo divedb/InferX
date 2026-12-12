@@ -12,9 +12,9 @@
 
 #include "absl/synchronization/mutex.h"
 #include "fake_tokenizer.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 
-namespace inferx::server {
+namespace inferx {
 namespace {
 
 /// Thread-safe fake TaskPoster: collects posted functions; the test
@@ -141,4 +141,4 @@ TEST(EncodeAwaiterTest, SyncFailureNeverSuspends) {
 }
 
 }  // namespace
-}  // namespace inferx::server
+}  // namespace inferx

@@ -9,12 +9,11 @@
 namespace inferx {
 
 class EngineCore;
+class TokenizerPool;
 
 }  // namespace inferx
 
 namespace inferx::server {
-
-class TokenizerPool;
 
 /// \brief The serving application: the assembly root and lifecycle
 ///        owner.

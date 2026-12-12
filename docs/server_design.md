@@ -14,7 +14,7 @@ state such as the engine stream and token counters. The engine
    HTTP handler              serving core (session coroutine)      engine
    ────────────              ────────────────────────────────      ──────
    parse JSON, build
-   CompletionRequest
+   GenerationInput
    admit (ServerState slot)
    stream = service->
      StartSession(request,
@@ -45,29 +45,24 @@ state such as the engine stream and token counters. The engine
   `TaskPoster`. Workers stay plain callback-driven threads — encode
   jobs never suspend, so a worker-side coroutine runtime would add
   machinery without adding value.
-- Everything below `src/server/http/` is framework-free: the only
-  event-loop abstraction crossing layer boundaries is `TaskPoster`
-  (`inferx/core/task_poster.h`). §12.6 states the full boundary rules.
-
-**Current state**: the coro_http frontend, the tokenizer pool, the
-serving core, and the `EngineCore`/`RequestStream` protocol are
-implemented; `EngineCore` is an API-shaped stub whose `Submit` fails
-every request through the normal terminal path (§4). The staged
-refactor's remaining step is the engine integration (§13, Step 5).
+- `TaskPoster` in `inferx/core/task_poster.h` is the only event-loop
+  abstraction crossing layers. HTTP handlers and session implementations
+  use async_simple privately.
 
 ---
 
-## 2. Data Types (`src/server/serving_types.h`, `inferx/core/task_poster.h`)
+## 2. Data types
 
-Result types shared with OpenAI formatting:
+- [VocabInfo](../include/inferx/tokenizer/vocab_info.h) carries the maximum
+  token ID, optional EOS ID and context length from the primary tokenizer.
+- [Session types](../include/inferx/engine/session_types.h) define
+  `GenerationInput`, `EmbeddingInput`, their events and streams, and
+  `SessionFailurePhase`. A completion ends at `Kind::kTerminal`. An
+  embedding produces a single terminal event.
+- [Serving types](../src/server/serving_types.h) hold HTTP response
+  metadata and the results used by OpenAI formatting.
 
 ```cpp
-struct VocabInfo {                       // read once at startup
-  TokenId max_token_id;
-  std::optional<TokenId> eos_token_id;
-  int64_t model_max_len;
-};
-
 struct CompletionResult {
   FinishReason reason;                   // kStopped/kLengthCapped/kAborted/kError
   std::string text;
@@ -110,7 +105,12 @@ struct StreamEvent {
 
 ---
 
-## 3. TokenizerPool (`src/server/tokenizer_pool.{h,cc}`)
+## 3. TokenizerPool
+
+The [pool](../include/inferx/tokenizer/tokenizer_pool.h) and
+[incremental decoder](../include/inferx/tokenizer/stream_detokenizer.h)
+belong to `inferx::tokenizer`. Implementations live in `src/tokenizer/`.
+The pool, awaiter and UTF-8 tests link directly to this target.
 
 Bounded prompt-encoding pool plus lazy per-thread decode instances.
 
@@ -147,7 +147,9 @@ class TokenizerPool {
   `this`.
 - **Decode**: synchronous on the calling thread —
   `DecodeTokenizerForCurrentThread()` lazily creates and caches one
-  instance per (thread, pool). Decode is fast and needs no queueing.
+  instance per calling thread. The pool holds its decoders until destruction
+  for reuse across sessions. Decoder loading occurs outside the queue lock.
+  Each session owns its own UTF-8 tail buffer in `StreamDetokenizer`.
 
 ---
 
@@ -209,18 +211,16 @@ moves the same request into the scheduler on the engine thread.
   implementation without touching the HTTP layer. In-process threads are
   the current choice — C++ gains nothing from process isolation here and
   would pay per-batch serialization.
-**Current state**: API shape only. `Submit` fails every request through
-the normal terminal path (`kError` / `UnimplementedError`) so the HTTP
-completion/embedding handlers exercise their full flow; the real engine
-thread loop lands with the engine integration (§13, Step 5).
+Production `EngineCore` runs the scheduler and model runner.
+`EngineCore::CreateForTest()` provides the immediate error stub.
 
 ---
 
 ## 5. HTTP Layer (`src/server/http/`)
 
-The frontend is coro_http / yalantinglibs (cinatra + coro_io +
-async_simple), a PRIVATE dependency; only this directory includes its
-headers.
+The frontend uses coro_http from yalantinglibs. Only HTTP code includes
+cinatra and coro_io. The session implementation files use async_simple
+through the server target's private dependency.
 
 ### 5.1 HttpServer
 
@@ -262,7 +262,7 @@ for ungated tokenization requests.
 parse (400 on bad JSON)
 BuildSamplingParams(rpc, defaults, VocabInfo)   → 400
 ServerState::Guard (overload or draining)      → 503 + Retry-After
-CompletionRequest → service->StartSession(request, poster)
+GenerationInput → service->StartSession(request, poster)
 stream = ... (the session coroutine does the rest; see §5.5)
 first event terminal? → RespondSessionFailure (clean HTTP status)
 kStarted? → (streaming: SSE headers + begin_chunked; meta)
@@ -483,16 +483,22 @@ that way.
 ## 11. Directory Structure / Dependency Direction
 
 ```
+include/inferx/tokenizer/
+  tokenizer_pool.h              // EncodeJob, EncodeAwaitable, TokenizerPool
+  stream_detokenizer.h          // incremental text decoding
+  vocab_info.h                  // vocabulary metadata
+include/inferx/engine/
+  session_types.h               // generation and embedding input and output
+  request_stream.h              // engine token events
+  inference_service.h           // submission boundary
+  engine_core.h                 // in-process engine
 src/server/
-  serve.cc                       // RunServe: thin wrapper over ServeApp.
-  serving_types.h                // result types, TaskPoster, VocabInfo.
-  server_state.h / .cc           // inflight/drain serving state (+ Guard).
-  serve_app.h / .cc           // assembly root: build, wire, run, teardown.
-  tokenizer_pool.h / .cc         // encode pool + EncodeAwaitable + decode.
-  request_stream.h               // StreamEvent + RequestStream +
-                                  //   RequestStreamProducer.
-  inference_service.h            // boundary interface accepting a move-only Request.
-  engine_core.h / .cc            // InferenceService over the real engine.
+  serve.cc                      // RunServe
+  serving_types.h               // HTTP formatting results and metadata
+  server_state.h / .cc          // admission and drain
+  serve_app.h / .cc             // assembly and lifecycle
+  completion_service.h / .cc    // generation session
+  embedding_service.h / .cc     // embedding session
   http/
     http_server.h / .cc          // pimpl frontend: transport + route
                                   //   registration (+ BearerAuthAspect)
@@ -518,9 +524,8 @@ http/ ──► TokenizerPool ──► Tokenizer (inferx::tokenizer)
               └───► Scheduler (exclusive owner after admission)
 ```
 
-- `http/` is the only coro_http/yalantinglibs touchpoint (a PRIVATE
-  dependency of `inferx::server`); no public header includes framework
-  types.
+- `inferx::tokenizer` has no link dependency on the engine or server.
+  Engine and tokenizer public headers do not include HTTP frameworks.
 - The engine never links the serving stack
   (`inferx_assert_not_linked` in `src/server/CMakeLists.txt`).
 - The `TokenizePipeline`/`CompletionPipeline`/`ResponseSink` classes of
@@ -617,16 +622,17 @@ class HttpServer {
   void Shutdown();                     // engine failure hook lands here
 };
 
-// src/server/completion_service.h (landed, Step 6) — the serving core
-struct CompletionRequest { prompt / messages_json / chat_options / sampling; };
+// include/inferx/engine/session_types.h
+struct GenerationInput { prompt / messages_json / chat_options / sampling; };
 struct CompletionEvent {   // kStarted | kTextDelta | kTerminal
   Kind kind; std::string text_delta;
   RequestId request_id; std::int64_t created;   // metadata
   FinishReason reason; SessionFailurePhase failure;
   std::uint32_t prompt_tokens, completion_tokens; Status error;
 };
+// src/server/completion_service.h
 class CompletionService {
-  CompletionStream StartSession(CompletionRequest, TaskPoster);
+  CompletionStream StartSession(GenerationInput, TaskPoster);
 };
 // EmbeddingService: the same shape for one-shot embedding sessions.
 
@@ -668,7 +674,7 @@ ModelRunner stay oblivious to the serving stack.
 
 | Stage | Owner |
 |---|---|
-| Create | handler assembles `CompletionRequest`/`EmbeddingRequest` (protocol → domain) |
+| Create | handler assembles `GenerationInput`/`EmbeddingInput` (protocol → domain) |
 | Session | `CompletionService::StartSession` — encode, context check, id, submit, and the token pump as one coroutine |
 | Submit | `InferenceService::Submit` — engine-side admission (shutting down → `FailedPrecondition`; queue full → `ResourceExhausted`), registers the stream |
 | Execute | engine thread (Scheduler + ModelRunner); invisible to the server |
@@ -684,10 +690,8 @@ ModelRunner stay oblivious to the serving stack.
 - The composition root's .cc files may include `http/` headers — they
   consume the frontend but never re-export framework types
   (`ServeApp`'s own header stays pimpl-clean).
-- The engine never links the serving stack (`inferx_assert_not_linked`);
-  the engine instead owns its client API (`include/inferx/engine`:
-  InferenceService, RequestStream, EngineCore), which the serving stack
-  consumes. `src/server/` includes no engine headers beyond those three.
+- The serving stack consumes the public engine API and session types.
+  CMake checks that the engine and tokenizer do not link the server.
 - Per-request state lives in handler coroutine frames; the only
   cross-request mutable serving state is `ServerState`.
 
@@ -809,6 +813,3 @@ is unchanged unless stated, and this document is updated with it.
   `detokenizer_test`, `request_session_test`, `http/sse_sink_test`);
   they target deleted pre-rewrite classes and will be rewritten with
   their replacements.
-- Stale framework names in code comments (e.g. `tokenizer_pool.h` still
-  says "Drogon keeps handler coroutines alive"); cleaned up as the
-  refactor steps touch each file.

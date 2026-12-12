@@ -5,9 +5,11 @@
 #include <utility>
 #include <vector>
 
+#include "async_simple/coro/Lazy.h"
 #include "inferx/core/logging.h"
 #include "inferx/engine/request_stream.h"
-#include "server/stream_detokenizer.h"
+#include "inferx/tokenizer/stream_detokenizer.h"
+#include "server/serving_types.h"
 
 namespace inferx::server {
 
@@ -23,7 +25,7 @@ void FailSession(EventStreamProducer<CompletionEvent>& producer,
 }
 
 async_simple::coro::Lazy<void> RunSession(
-    CompletionService::Deps deps, CompletionRequest request,
+    CompletionService::Deps deps, GenerationInput request,
     EventStreamProducer<CompletionEvent> producer, TaskPoster poster) {
   // 1. Encode: chat renders the template (no special tokens), plain
   //    prompts add them. Suspends until a pool worker finishes.
@@ -142,7 +144,7 @@ async_simple::coro::Lazy<void> RunSession(
 
 CompletionService::CompletionService(Deps deps) : deps_(deps) {}
 
-CompletionStream CompletionService::StartSession(CompletionRequest request,
+CompletionStream CompletionService::StartSession(GenerationInput request,
                                                  TaskPoster poster) {
   EventStreamProducer<CompletionEvent> producer{poster};
   CompletionStream stream = producer.MakeStream();

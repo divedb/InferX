@@ -9,7 +9,7 @@
 #include "fake_tokenizer.h"
 #include "inferx/engine/engine_core.h"
 #include "server/serve_app.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 #include "ylt/coro_http/coro_http_client.hpp"
 
 // Assembly-level tests over ServeApp: component construction order,

@@ -1,6 +1,6 @@
 # InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
 
-Step 0–3 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 4–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+Step 0–4 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 5–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
 
 ## 目标与边界
 
@@ -21,7 +21,7 @@ ServeApp
 | 当前实现 | 目标 | 迁移步骤 |
 |---|---|---|
 | CompletionRequest、CompletionService | GenerationInput、Engine::Generate | 4–6 |
-| EmbeddingRequest、EmbeddingService | EmbeddingInput、Engine::Embed | 7 |
+| EmbeddingRequest、EmbeddingService | EmbeddingInput、Engine::Embed | 4、7 |
 | InferenceService、FakeInferenceService | 生产路径直连 EngineCore，测试使用可控执行器 | 8–9 |
 | GenerateRequest → Request | Engine 构造一次 Request，按值移动 | 3、6 |
 | server 下的 TokenizerPool、StreamDetokenizer | 由 Engine 使用，代码归入 tokenizer 模块 | 4 |
@@ -115,12 +115,18 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 
 ### Step 4 · 移出 tokenizer 组件与公共类型
 
-- [ ] 将 src/server/tokenizer_pool.*、stream_detokenizer.* 移至 src/tokenizer/，供跨目标使用的头放入 include/inferx/tokenizer/。调整命名空间、前置声明、测试 include 和 CMake 源列表。
-- [ ] 拆分 serving_types.h。VocabInfo 归 tokenizer，生成和 embedding 的输入、事件、失败阶段归 engine，HTTP 输出格式相关类型留在 server。保留事件终态识别规则。
-- [ ] 让现有 service 暂时消费新类型，先迁移声明再迁移执行逻辑。核对 async_simple 的实际使用点，通过私有依赖提供协程实现，公共头不包含 HTTP 框架头。
-- [ ] 保持池内 worker 编码、当前调用线程增量解码的方式。检查每线程 tokenizer 缓存、队列上限、池析构和 UTF-8 尾部 Flush。
+- [x] 将 src/server/tokenizer_pool.*、stream_detokenizer.* 移至 src/tokenizer/，供跨目标使用的头放入 include/inferx/tokenizer/。调整命名空间、前置声明、测试 include 和 CMake 源列表。
+- [x] 拆分 serving_types.h。VocabInfo 归 tokenizer，生成和 embedding 的输入、事件、失败阶段归 engine，HTTP 输出格式相关类型留在 server。保留事件终态识别规则。
+- [x] 让现有 service 暂时消费新类型，先迁移声明再迁移执行逻辑。核对 async_simple 的实际使用点，通过私有依赖提供协程实现，公共头不包含 HTTP 框架头。
+- [x] 保持池内 worker 编码、当前调用线程增量解码的方式。检查每线程 tokenizer 缓存、队列上限、池析构和 UTF-8 尾部 Flush。
 
 **验收**：tokenizer_pool_test、encode_awaiter_test、stream_detokenizer_test 通过。inferx_tokenizer 不链接 inferx_engine 或 inferx_server。
+
+**验证记录**（2026-12-12）
+
+- Release 构建及 19 项回归测试通过。三个迁移后的 tokenizer 测试均未链接 engine 或 server。池、编码等待、增量解码、HF tokenizer 和会话事件测试各连续通过 20 次。
+- engine/session_types.h 定义 GenerationInput、EmbeddingInput、事件和失败阶段。服务暂时保留会话执行逻辑。TokenizerPool 按调用线程 ID 持有解码器直到池析构，测试覆盖跨会话复用、线程隔离、析构释放、队列满、退出时排空任务和 UTF-8 尾部处理。
+- 本地 Qwen3-0.6B 探针的 5 次测量各完成 64 tokens。首个 SSE 事件耗时中位数 393.5 ms，输出吞吐约 188 tokens/s。断连后 50 ms 采样时引擎活跃数及 HTTP 在途数均为 0。
 
 ### Step 5 · 增加 Engine 入口和可测试装配
 
@@ -206,7 +212,7 @@ ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
 
 # Step 4–7：编码、解码、会话。新测试名在对应步骤注册
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
-  -R '^(stream_detokenizer|tokenizer_pool|encode_awaiter|completion_service|engine_generation|engine_embedding)_test$'
+  -R '^(session_types|hf_tokenizer|chat_template|stream_detokenizer|tokenizer_pool|encode_awaiter|completion_service|engine_generation|engine_embedding)_test$'
 
 # Step 2、8：需要允许进程监听本机回环地址
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \

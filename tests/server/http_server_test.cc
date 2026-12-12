@@ -17,7 +17,7 @@
 #include "server/http/http_server.h"
 #include "server/http/routes.h"
 #include "server/server_state.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 #include "ylt/coro_http/coro_http_client.hpp"
 
 // End-to-end tests over the real coro_http frontend: a HttpServer backed

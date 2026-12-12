@@ -9,7 +9,7 @@
 #include "http/task_poster.h"
 #include "server/server_state.h"
 #include "server/serving_types.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 
 namespace inferx::server::http {
 

@@ -3,7 +3,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,15 +11,6 @@
 #include "inferx/tokenizer/id.h"
 
 namespace inferx::server {
-
-// ---------------------------------------------------------------------------
-// Vocabulary metadata (read once at startup from the tokenizer pool).
-
-struct VocabInfo {
-  TokenId max_token_id = 0;
-  std::optional<TokenId> eos_token_id;
-  int64_t model_max_len = 0;
-};
 
 // ---------------------------------------------------------------------------
 // Result types shared between the HTTP layer and formatting.
@@ -45,23 +35,6 @@ struct DetokenizeResult {
 struct EmbeddingResult {
   std::vector<float> embedding;
   std::uint32_t prompt_tokens = 0;
-};
-
-// TaskPoster (the event-loop abstraction producers use to resume
-// consumers) lives in inferx/core/task_poster.h — shared with the
-// engine's client services (docs/server_design.md §2).
-
-// ---------------------------------------------------------------------------
-// Session failure phases.
-
-/// \brief Which serving stage a session failure came from. The serving
-///        core reports what failed; the HTTP layer owns the mapping to
-///        status codes and error bodies.
-enum class SessionFailurePhase : std::uint8_t {
-  kNone = 0,        ///< Success (no failure).
-  kEncode,          ///< Prompt preparation failed (queue full, etc.).
-  kContextLength,   ///< Prompt + max_tokens exceeds the model context.
-  kEngine,          ///< Submit refused or the engine failed the request.
 };
 
 // ---------------------------------------------------------------------------

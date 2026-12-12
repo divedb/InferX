@@ -1,14 +1,15 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <future>
 #include <memory>
 #include <utility>
 #include <vector>
 
 #include "fake_tokenizer.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 
-namespace inferx::server {
+namespace inferx {
 namespace {
 
 using ResultPromise =
@@ -69,35 +70,35 @@ TEST(TokenizerPoolTest, ChatJobRendersTemplateWithoutSpecialTokens) {
   }
 }
 
-TEST(TokenizerPoolTest, QueueBoundRejects) {
-  auto prompt = std::make_shared<FakeTokenizer>();
-  auto pool = TokenizerPool::CreateForTest({prompt}, /*queue_limit=*/1);
+TEST(TokenizerPoolTest, QueueBoundRejectsAndShutdownDrainsAcceptedJobs) {
+  using namespace std::chrono_literals;
+  std::promise<void> started;
+  std::promise<void> release;
+  auto unblock = release.get_future().share();
+  auto pool = TokenizerPool::CreateForTest({std::make_shared<FakeTokenizer>()}, 1);
   ASSERT_TRUE(pool.ok()) << pool.status();
 
-  // Every submission resolves its own promise, rejection included, so
-  // the futures can never dangle.
-  auto submit = [&](const char* text)
-      -> std::future<StatusOr<std::vector<TokenId>>> {
-    auto p = MakePromise();
-    auto f = p->get_future();
-    Status status = (*pool)->Submit(TextJob(text, p));
-    if (!status.ok()) p->set_value(status);
-    return f;
+  // Hold the only worker so the capacity check cannot race a dequeue.
+  EncodeJob first;
+  first.text = "a";
+  first.on_done = [&](auto result) {
+    EXPECT_TRUE(result.ok());
+    started.set_value();
+    unblock.wait_for(5s);
   };
-  EXPECT_TRUE(submit("a").get().ok());
-  // Fill the queue (limit 1) while the worker drains the first job, then
-  // observe a rejection.
-  auto second = submit("b");
-  bool saw_rejection = false;
-  for (int i = 0; i < 200 && !saw_rejection; ++i) {
-    auto attempt = submit("c");
-    if (attempt.get().status().code() ==
-        absl::StatusCode::kResourceExhausted) {
-      saw_rejection = true;
-    }
-  }
-  EXPECT_TRUE(saw_rejection);
-  EXPECT_TRUE(second.get().ok());
+  ASSERT_TRUE((*pool)->Submit(std::move(first)).ok());
+  ASSERT_EQ(started.get_future().wait_for(5s), std::future_status::ready);
+  auto second = MakePromise();
+  auto done = second->get_future();
+  EXPECT_TRUE((*pool)->Submit(TextJob("b", second)).ok());
+  EXPECT_EQ((*pool)->Submit(TextJob("c", MakePromise())).code(),
+            absl::StatusCode::kResourceExhausted);
+  release.set_value();
+  pool->reset();
+  ASSERT_EQ(done.wait_for(0s), std::future_status::ready);
+  auto result = done.get();
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(*result, std::vector<TokenId>{98});
 }
 
 TEST(TokenizerPoolTest, DecodeUsesTheSharedTestInstance) {
@@ -132,4 +133,4 @@ TEST(TokenizerPoolTest, VocabInfoFromPrimary) {
 }
 
 }  // namespace
-}  // namespace inferx::server
+}  // namespace inferx

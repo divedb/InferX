@@ -3,8 +3,7 @@
 # queue types live here, plus the serving-facing client boundary
 # (InferenceService/RequestStream in include/inferx/engine, EngineCore in
 # engine_core.cc — the engine's public client API, docs/server_design.md
-# §4). Tokenizer-facing serving components live in the server library
-# under src/server.
+# §4). Public generation and embedding types live in session_types.h.
 inferx_add_library(
   NAME engine
   SRCS

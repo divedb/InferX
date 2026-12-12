@@ -11,13 +11,13 @@
 #include <utility>
 #include <vector>
 
+#include "async_simple/coro/Lazy.h"
 #include "fake_engine.h"
 #include "fake_tokenizer.h"
 #include "inferx/engine/engine_core.h"
 #include "server/completion_service.h"
 #include "server/embedding_service.h"
-#include "server/serving_types.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 
 // Unit tests for CompletionService — the serving core — over a
 // FakeTokenizer pool and fake engines, with no HTTP and no GPU: the
@@ -80,7 +80,7 @@ struct SessionOutcome {
 };
 
 async_simple::coro::Lazy<void> ConsumeSession(CompletionService& service,
-                                              CompletionRequest request,
+                                              GenerationInput request,
                                               TaskPoster poster,
                                               SessionOutcome* out) {
   CompletionStream stream = service.StartSession(std::move(request), poster);
@@ -104,7 +104,7 @@ async_simple::coro::Lazy<void> ConsumeSession(CompletionService& service,
 
 /// Drives one session to completion through the manual poster and
 /// returns the outcome.
-SessionOutcome RunSession(CompletionService& service, CompletionRequest request,
+SessionOutcome RunSession(CompletionService& service, GenerationInput request,
                           ManualPoster* poster) {
   SessionOutcome outcome;
   std::atomic<bool> done{false};
@@ -129,8 +129,8 @@ std::unique_ptr<TokenizerPool> FakePool(std::size_t queue_limit = 8) {
   return pool.ok() ? std::move(*pool) : nullptr;
 }
 
-CompletionRequest PlainPrompt(std::string prompt) {
-  CompletionRequest request;
+GenerationInput PlainPrompt(std::string prompt) {
+  GenerationInput request;
   request.prompt = std::move(prompt);
   return request;
 }
@@ -241,7 +241,7 @@ TEST(EmbeddingServiceTest, CancelBeforeAndDuringSubmission) {
     ASSERT_NE(pool, nullptr);
     PausedEngine engine;
     EmbeddingService service{{pool.get(), &engine}};
-    auto stream = service.StartSession(EmbeddingRequest{"ab"}, poster.poster());
+    auto stream = service.StartSession(EmbeddingInput{"ab"}, poster.poster());
     ASSERT_TRUE(poster.WaitForPost());
     if (early) {
       stream.Cancel();
@@ -331,7 +331,7 @@ TEST(CompletionServiceTest, ContextLengthExceededSurfacesAsTerminal) {
   CompletionService service{{pool.get(), &engine, vocab}};
   ManualPoster poster;
 
-  CompletionRequest request = PlainPrompt("ab");
+  GenerationInput request = PlainPrompt("ab");
   request.sampling.max_tokens = 8;  // 2 + 8 > 4.
   SessionOutcome outcome = RunSession(service, std::move(request), &poster);
 

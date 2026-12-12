@@ -2,27 +2,10 @@
 # tests (openai_protocol, detokenizer, request_session, sse_sink) still
 # target deleted pre-rewrite classes; they will be rewritten with their
 # replacements (StreamDetokenizer, SseWriter, engine integration).
-include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
-
-inferx_add_test(
-  NAME stream_detokenizer_test
-  SRCS stream_detokenizer_test.cc
-  DEPS inferx::server
-  LABELS unit
-)
-
-inferx_add_test(
-  NAME tokenizer_pool_test
-  SRCS tokenizer_pool_test.cc
-  DEPS inferx::server
-  LABELS unit
-)
-
-inferx_add_test(
-  NAME encode_awaiter_test
-  SRCS encode_awaiter_test.cc
-  DEPS inferx::server
-  LABELS unit
+include_directories(
+  ${PROJECT_SOURCE_DIR}/tests/support
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${PROJECT_SOURCE_DIR}/src
 )
 
 inferx_add_test(

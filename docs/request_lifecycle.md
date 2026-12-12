@@ -25,7 +25,7 @@ sequenceDiagram
     break 准入失败
         H-->>C: 503 + Retry-After
     end
-    H->>S: StartSession(CompletionRequest, poster)
+    H->>S: StartSession(GenerationInput, poster)
     S->>T: co_await EncodeAsync<br/>(chat模板渲染 或 裸prompt)
     T-->>S: prompt_tokens
     break 消费者已取消
@@ -163,9 +163,12 @@ stateDiagram-v2
 | 线程 | 运行体 | 职责 |
 |---|---|---|
 | IO 线程 × N | coro_http 连接 + Handler 协程 + session 协程 | 解析、SSE 写出、事件消费（`stream.Next()` 挂起，poster 唤醒） |
-| TokenizerPool worker | EncodeAsync job | chat 模板渲染 + encode；detok tokenizer 借用 |
+| TokenizerPool worker | EncodeAsync job | chat 模板渲染和 prompt 编码 |
 | 引擎线程 × 1 | EngineLoop::Run | 命令排干、Schedule、ExecuteModel、UpdateFromOutput、PumpTokens、FinishPass |
 | GPU stream | kernel/graph replay | 异步执行，步末 SynchronizeStream 拿回采样结果 |
+
+[会话类型](../include/inferx/engine/session_types.h)由引擎公开。分词池为每个调用线程
+按需加载解码器并持有到池析构。每个生成会话单独持有 StreamDetokenizer，独立缓冲未完成的 UTF-8 字节。
 
 跨线程的只有两类原语：`EngineCommandQueue::Push`（生产者 → 引擎）
 和 `EventStream::Push` + `TaskPoster`（生产者 → 消费者唤醒）。

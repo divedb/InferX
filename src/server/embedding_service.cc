@@ -4,8 +4,9 @@
 #include <utility>
 #include <vector>
 
-#include "inferx/core/logging.h"
+#include "async_simple/coro/Lazy.h"
 #include "inferx/engine/request_stream.h"
+#include "server/serving_types.h"
 
 namespace inferx::server {
 
@@ -20,7 +21,7 @@ void FailSession(EventStreamProducer<EmbeddingEvent>& producer,
 }
 
 async_simple::coro::Lazy<void> RunSession(
-    EmbeddingService::Deps deps, EmbeddingRequest request,
+    EmbeddingService::Deps deps, EmbeddingInput request,
     EventStreamProducer<EmbeddingEvent> producer, TaskPoster poster) {
   // 1. Encode.
   EncodeJob job;
@@ -95,7 +96,7 @@ async_simple::coro::Lazy<void> RunSession(
 
 EmbeddingService::EmbeddingService(Deps deps) : deps_(deps) {}
 
-EmbeddingStream EmbeddingService::StartSession(EmbeddingRequest request,
+EmbeddingStream EmbeddingService::StartSession(EmbeddingInput request,
                                                TaskPoster poster) {
   EventStreamProducer<EmbeddingEvent> producer{poster};
   EmbeddingStream stream = producer.MakeStream();

@@ -1,42 +1,12 @@
 #ifndef INFERX_SERVER_EMBEDDING_SERVICE_H_
 #define INFERX_SERVER_EMBEDDING_SERVICE_H_
 
-#include <cstdint>
-#include <string>
-#include <utility>
-#include <vector>
-
-#include "async_simple/coro/Lazy.h"
-#include "inferx/core/event_stream.h"
-#include "inferx/core/status.h"
 #include "inferx/core/task_poster.h"
 #include "inferx/engine/inference_service.h"
-#include "server/serving_types.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/engine/session_types.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 
 namespace inferx::server {
-
-/// \brief Protocol-neutral embedding request (docs/server_design.md
-///        §5.5).
-struct EmbeddingRequest {
-  /// Raw prompt to embed.
-  std::string prompt;
-};
-
-/// \brief The embedding session's single event: the terminal, carrying
-///        the vector on success or the failure otherwise.
-struct EmbeddingEvent {
-  bool terminal = true;  ///< Embeddings have no deltas.
-  SessionFailurePhase failure = SessionFailurePhase::kNone;
-  Status error;
-  std::vector<float> embedding;
-  std::uint32_t prompt_tokens = 0;
-  /// Response metadata.
-  RequestId request_id = 0;
-  std::int64_t created = 0;
-};
-
-using EmbeddingStream = EventStream<EmbeddingEvent>;
 
 /// \brief The serving core for embeddings: prompt
 ///        preparation, engine submission, and the terminal event
@@ -63,7 +33,7 @@ class EmbeddingService {
   ///
   /// \return The consumer-side stream; never fails synchronously
   ///         (programming errors aside).
-  EmbeddingStream StartSession(EmbeddingRequest request, TaskPoster poster);
+  EmbeddingStream StartSession(EmbeddingInput request, TaskPoster poster);
 
  private:
   Deps deps_;

@@ -1,3 +1,27 @@
+# Pool and streaming tests use test tokenizers even without tokenizers-cpp.
+include_directories(${PROJECT_SOURCE_DIR}/tests/support)
+
+inferx_add_test(
+  NAME stream_detokenizer_test
+  SRCS stream_detokenizer_test.cc
+  DEPS inferx::tokenizer
+  LABELS unit
+)
+
+inferx_add_test(
+  NAME tokenizer_pool_test
+  SRCS tokenizer_pool_test.cc
+  DEPS inferx::tokenizer
+  LABELS unit
+)
+
+inferx_add_test(
+  NAME encode_awaiter_test
+  SRCS encode_awaiter_test.cc
+  DEPS inferx::tokenizer
+  LABELS unit
+)
+
 # Tokenizer subsystem tests: they exercise the real tokenizers-cpp backend
 # and the minja renderer, so they are registered only when the backend is
 # built. Fixtures are checked out under tests/testdata and referenced

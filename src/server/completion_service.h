@@ -1,66 +1,12 @@
 #ifndef INFERX_SERVER_COMPLETION_SERVICE_H_
 #define INFERX_SERVER_COMPLETION_SERVICE_H_
 
-#include <cstdint>
-#include <string>
-#include <utility>
-#include <vector>
-
-#include "async_simple/coro/Lazy.h"
-#include "inferx/core/event_stream.h"
-#include "inferx/core/status.h"
 #include "inferx/core/task_poster.h"
 #include "inferx/engine/inference_service.h"
-#include "inferx/sampling/sampling_params.h"
-#include "server/serving_types.h"
-#include "server/tokenizer_pool.h"
+#include "inferx/engine/session_types.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
 
 namespace inferx::server {
-
-/// \brief Protocol-neutral completion request: what a handler assembles
-///        from its RPC and hands to the service (docs/server_design.md
-///        §5.5).
-struct CompletionRequest {
-  /// Raw prompt (text completions) — exactly one of prompt /
-  /// messages_json is populated.
-  std::string prompt;
-  /// Chat messages array, serialized (chat completions); rendered
-  /// through the chat template by the encode pool.
-  std::string messages_json;
-  /// Chat template flags/tools (chat requests only).
-  ChatTemplateOptions chat_options;
-  /// Assembled sampling parameters (defaults merged, validated).
-  sampling::SamplingParams sampling;
-};
-
-/// \brief One event on a CompletionStream. The service decides WHEN
-///        events flow; the handler decides how to render them (SSE
-///        frames or a buffered JSON response).
-struct CompletionEvent {
-  enum class Kind : std::uint8_t {
-    kStarted,    ///< Session accepted; request_id/created valid.
-    kTextDelta,  ///< Detokenized incremental text.
-    kTerminal,   ///< Terminal: reason/usage/error; exactly once, last.
-  };
-  Kind kind = Kind::kTerminal;
-
-  /// kTextDelta: the incremental text.
-  std::string text_delta;
-
-  /// kStarted (and kTerminal): response metadata.
-  RequestId request_id = 0;
-  std::int64_t created = 0;
-
-  /// kTerminal fields.
-  FinishReason reason = FinishReason::kStopped;
-  SessionFailurePhase failure = SessionFailurePhase::kNone;
-  std::uint32_t prompt_tokens = 0;
-  std::uint32_t completion_tokens = 0;
-  /// Non-OK only when failure != kNone.
-  Status error;
-};
-
-using CompletionStream = EventStream<CompletionEvent>;
 
 /// \brief The serving core for completions: prompt
 ///        preparation, engine submission, and the token→text pump
@@ -93,7 +39,7 @@ class CompletionService {
   ///
   /// \return The consumer-side stream; never fails synchronously
   ///         (programming errors aside).
-  CompletionStream StartSession(CompletionRequest request, TaskPoster poster);
+  CompletionStream StartSession(GenerationInput request, TaskPoster poster);
 
  private:
   Deps deps_;

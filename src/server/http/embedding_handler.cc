@@ -34,7 +34,7 @@ async_simple::coro::Lazy<void> EmbeddingHttpHandler::Handle(
     co_return;
   }
 
-  EmbeddingRequest embedding;
+  EmbeddingInput embedding;
   embedding.prompt = std::move(rpc->input);
   TaskPoster poster = MakeTaskPoster(request.get_conn());
   EmbeddingStream stream = service_.StartSession(std::move(embedding),
