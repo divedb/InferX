@@ -2,9 +2,8 @@
 #define INFERX_SERVER_COMPLETION_SERVICE_H_
 
 #include "inferx/core/task_poster.h"
-#include "inferx/engine/inference_service.h"
+#include "engine/session_resources.h"
 #include "inferx/engine/session_types.h"
-#include "inferx/tokenizer/tokenizer_pool.h"
 
 namespace inferx::server {
 
@@ -14,14 +13,7 @@ namespace inferx::server {
 ///        coroutine runs on the caller's event loop (the TaskPoster).
 class CompletionService {
  public:
-  struct Deps {
-    /// Prompt encode + per-thread decode (must be non-null).
-    TokenizerPool* tokenizers = nullptr;
-    /// Inference service (non-null — routes register only then).
-    InferenceService* engine = nullptr;
-    /// Vocabulary metadata (context-length check).
-    VocabInfo vocab;
-  };
+  using Deps = SessionResources;
 
   explicit CompletionService(Deps deps);
 

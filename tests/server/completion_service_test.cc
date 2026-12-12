@@ -123,7 +123,7 @@ SessionOutcome RunSession(CompletionService& service, GenerationInput request,
   return outcome;
 }
 
-std::unique_ptr<TokenizerPool> FakePool(std::size_t queue_limit = 8) {
+std::shared_ptr<TokenizerPool> FakePool(std::size_t queue_limit = 8) {
   auto pool = TokenizerPool::CreateForTest(
       {std::make_shared<FakeTokenizer>()}, queue_limit);
   return pool.ok() ? std::move(*pool) : nullptr;
@@ -165,14 +165,14 @@ TEST(CompletionServiceTest, CancellationBeforeEncodeResumesSkipsSubmission) {
   ManualPoster poster;
   auto pool = FakePool();
   ASSERT_NE(pool, nullptr);
-  PausedEngine engine;
-  CompletionService service{{pool.get(), &engine, pool->vocab_info()}};
+  auto engine = std::make_shared<PausedEngine>();
+  CompletionService service{{pool, engine, pool->vocab_info()}};
   auto stream = service.StartSession(PlainPrompt("ab"), poster.poster());
   ASSERT_TRUE(poster.WaitForPost());
   stream.Cancel();
   poster.Drain();
 
-  EXPECT_EQ(engine.submitted, 0u);
+  EXPECT_EQ(engine->submitted, 0u);
   ASSERT_TRUE(stream.Next().await_ready());
   auto terminal = stream.Next().await_resume();
   ASSERT_TRUE(terminal);
@@ -187,25 +187,25 @@ TEST(CompletionServiceTest, CancellationDuringSubmitOrAfterFirstBatch) {
     ManualPoster poster;
     auto pool = FakePool();
     ASSERT_NE(pool, nullptr);
-    PausedEngine engine;
-    CompletionService service{{pool.get(), &engine, pool->vocab_info()}};
+    auto engine = std::make_shared<PausedEngine>();
+    CompletionService service{{pool, engine, pool->vocab_info()}};
     auto stream = service.StartSession(PlainPrompt("ab"), poster.poster());
-    if (during_submit) engine.on_submit = [&] { stream.Cancel(); };
+    if (during_submit) engine->on_submit = [&] { stream.Cancel(); };
     ASSERT_TRUE(poster.WaitForPost());
     poster.Drain();
 
-    ASSERT_EQ(engine.submitted, 1u);
+    ASSERT_EQ(engine->submitted, 1u);
     ASSERT_TRUE(stream.Next().await_ready());
     auto started = stream.Next().await_resume();
     ASSERT_TRUE(started);
     EXPECT_EQ(started->kind, CompletionEvent::Kind::kStarted);
-    EXPECT_EQ(engine.cancelled->load(), during_submit);
+    EXPECT_EQ(engine->cancelled->load(), during_submit);
     EXPECT_FALSE(stream.Next().await_ready());
 
     if (!during_submit) {
       StreamEvent batch;
       batch.tokens = {97, 98};
-      engine.producer.Push(std::move(batch));
+      engine->producer.Push(std::move(batch));
       poster.Drain();
       ASSERT_TRUE(stream.Next().await_ready());
       auto delta = stream.Next().await_resume();
@@ -214,14 +214,14 @@ TEST(CompletionServiceTest, CancellationDuringSubmitOrAfterFirstBatch) {
       EXPECT_EQ(delta->text_delta, "ab");
       stream.Cancel();
     }
-    EXPECT_TRUE(engine.cancelled->load());
+    EXPECT_TRUE(engine->cancelled->load());
     EXPECT_FALSE(stream.Next().await_ready());
 
     StreamEvent aborted;
     aborted.terminal = true;
     aborted.reason = FinishReason::kAborted;
     aborted.num_prompt_tokens = 2;
-    engine.producer.Push(std::move(aborted));
+    engine->producer.Push(std::move(aborted));
     poster.Drain();
     ASSERT_TRUE(stream.Next().await_ready());
     auto terminal = stream.Next().await_resume();
@@ -239,23 +239,23 @@ TEST(EmbeddingServiceTest, CancelBeforeAndDuringSubmission) {
     ManualPoster poster;
     auto pool = FakePool();
     ASSERT_NE(pool, nullptr);
-    PausedEngine engine;
-    EmbeddingService service{{pool.get(), &engine}};
+    auto engine = std::make_shared<PausedEngine>();
+    EmbeddingService service{{pool, engine, pool->vocab_info()}};
     auto stream = service.StartSession(EmbeddingInput{"ab"}, poster.poster());
     ASSERT_TRUE(poster.WaitForPost());
     if (early) {
       stream.Cancel();
     } else {
-      engine.on_submit = [&] { stream.Cancel(); };
+      engine->on_submit = [&] { stream.Cancel(); };
     }
     poster.Drain();
-    EXPECT_EQ(engine.submitted, early ? 0u : 1u);
+    EXPECT_EQ(engine->submitted, early ? 0u : 1u);
     if (!early) {
-      EXPECT_TRUE(engine.cancelled->load());
+      EXPECT_TRUE(engine->cancelled->load());
       StreamEvent aborted;
       aborted.terminal = true;
       aborted.reason = FinishReason::kAborted;
-      engine.producer.Push(std::move(aborted));
+      engine->producer.Push(std::move(aborted));
       poster.Drain();
     }
     ASSERT_TRUE(stream.Next().await_ready());
@@ -269,8 +269,9 @@ TEST(EmbeddingServiceTest, CancelBeforeAndDuringSubmission) {
 TEST(CompletionServiceTest, HappyPathDeliversStartedDeltaTerminal) {
   auto pool = FakePool();
   ASSERT_NE(pool, nullptr);
-  FakeInferenceService engine{{97, 98}};  // "ab" through FakeTokenizer.
-  CompletionService service{{pool.get(), &engine, pool->vocab_info()}};
+  auto engine = std::make_shared<FakeInferenceService>(
+      std::vector<TokenId>{97, 98});
+  CompletionService service{{pool, engine, pool->vocab_info()}};
   ManualPoster poster;
 
   SessionOutcome outcome = RunSession(service, PlainPrompt("ab"), &poster);
@@ -291,13 +292,13 @@ TEST(CompletionServiceTest, HappyPathDeliversStartedDeltaTerminal) {
 TEST(CompletionServiceTest, FullEncodeQueueFailsBeforeSubmission) {
   auto pool = FakePool(/*queue_limit=*/0);
   ASSERT_NE(pool, nullptr);
-  PausedEngine engine;
-  CompletionService service{{pool.get(), &engine, pool->vocab_info()}};
+  auto engine = std::make_shared<PausedEngine>();
+  CompletionService service{{pool, engine, pool->vocab_info()}};
   ManualPoster poster;
 
   auto outcome = RunSession(service, PlainPrompt("ab"), &poster);
   EXPECT_FALSE(outcome.got_started);
-  EXPECT_EQ(engine.submitted, 0u);
+  EXPECT_EQ(engine->submitted, 0u);
   ASSERT_TRUE(outcome.saw_terminal);
   EXPECT_EQ(outcome.terminal.failure, SessionFailurePhase::kEncode);
   EXPECT_EQ(outcome.terminal.error.code(), absl::StatusCode::kResourceExhausted);
@@ -307,7 +308,7 @@ TEST(CompletionServiceTest, EngineFailureSurfacesAsTerminal) {
   auto pool = FakePool();
   ASSERT_NE(pool, nullptr);
   auto engine = EngineCore::CreateForTest();  // Fails every submission.
-  CompletionService service{{pool.get(), engine.get(), pool->vocab_info()}};
+  CompletionService service{{pool, std::move(engine), pool->vocab_info()}};
   ManualPoster poster;
 
   SessionOutcome outcome = RunSession(service, PlainPrompt("ab"), &poster);
@@ -324,11 +325,12 @@ TEST(CompletionServiceTest, EngineFailureSurfacesAsTerminal) {
 TEST(CompletionServiceTest, ContextLengthExceededSurfacesAsTerminal) {
   auto pool = FakePool();
   ASSERT_NE(pool, nullptr);
-  FakeInferenceService engine{{97, 98}};
+  auto engine = std::make_shared<FakeInferenceService>(
+      std::vector<TokenId>{97, 98});
   // FakeTokenizer reports model_max_len 8192; ask for more.
   VocabInfo vocab = pool->vocab_info();
   vocab.model_max_len = 4;
-  CompletionService service{{pool.get(), &engine, vocab}};
+  CompletionService service{{pool, engine, vocab}};
   ManualPoster poster;
 
   GenerationInput request = PlainPrompt("ab");

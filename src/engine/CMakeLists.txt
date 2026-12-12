@@ -1,9 +1,5 @@
-# inferx_engine -- architecture, scheduling, and orchestration are ordinary
-# C++. ModelRunner, Worker, persistent InputBatch state, and the request/
-# queue types live here, plus the serving-facing client boundary
-# (InferenceService/RequestStream in include/inferx/engine, EngineCore in
-# engine_core.cc — the engine's public client API, docs/server_design.md
-# §4). Public generation and embedding types live in session_types.h.
+# Engine owns the tokenizer pool and EngineCore. Public generation and
+# embedding types live in session_types.h.
 inferx_add_library(
   NAME engine
   SRCS
@@ -13,6 +9,7 @@ inferx_add_library(
     model_runner.cc
     worker.cc
     input_batch.cc
+    engine.cc
     engine_core.cc
     engine_loop.cc
     output_processor.cc
@@ -20,6 +17,7 @@ inferx_add_library(
   PRIVATE_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/src
   DEPS
     inferx::core
+    inferx::tokenizer
     inferx::cache_manager
     inferx::models
     inferx::sampling

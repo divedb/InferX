@@ -66,6 +66,9 @@ class TokenizerPool {
 
   ~TokenizerPool();
 
+  void RequestStop();
+  void WaitStopped();
+
   TokenizerPool(const TokenizerPool&) = delete;
   TokenizerPool& operator=(const TokenizerPool&) = delete;
 

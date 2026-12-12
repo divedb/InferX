@@ -1,0 +1,62 @@
+#ifndef INFERX_ENGINE_ENGINE_H_
+#define INFERX_ENGINE_ENGINE_H_
+
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+
+#include "inferx/config/cache_config.h"
+#include "inferx/config/execution_config.h"
+#include "inferx/config/parallel_config.h"
+#include "inferx/config/scheduler_config.h"
+#include "inferx/engine/inference_service.h"
+#include "inferx/tokenizer/tokenizer_pool.h"
+
+namespace inferx {
+
+struct SessionResources;
+
+/// Owns the tokenizer workers and the inference backend independently of HTTP.
+class Engine {
+ public:
+  static StatusOr<std::unique_ptr<Engine>> Create(
+      const ModelConfig& model, const CacheConfig& cache,
+      const SchedulerConfig& scheduler, const ExecutionConfig& execution,
+      const ParallelConfig& parallel, std::size_t tokenizer_workers,
+      std::size_t tokenizer_queue_limit);
+
+  /// A null backend provides only tokenization, without loading a model.
+  static StatusOr<std::unique_ptr<Engine>> CreateForTest(
+      std::unique_ptr<TokenizerPool> tokenizers,
+      std::unique_ptr<InferenceService> backend);
+
+  ~Engine();
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+
+  [[nodiscard]] bool HasInference() const;
+  [[nodiscard]] VocabInfo vocab_info() const;
+  /// Await immediately. Keep the caller's event loop alive through resumption.
+  EncodeAwaitable EncodeAsync(EncodeJob job, TaskPoster poster);
+  StatusOr<std::string> Decode(std::span<const TokenId> ids,
+                               bool skip_special_tokens = true);
+
+  void SetFailureHook(std::function<void(Status)> hook);
+  /// Reject new work and let accepted encode jobs finish.
+  void RequestStop();
+  /// Join workers after RequestStop. Posted continuations run on the caller.
+  void WaitStopped();
+
+ private:
+  friend struct SessionResources;
+  Engine(std::unique_ptr<TokenizerPool> tokenizers,
+         std::unique_ptr<InferenceService> backend);
+  class Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace inferx
+
+#endif  // INFERX_ENGINE_ENGINE_H_

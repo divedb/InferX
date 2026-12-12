@@ -8,7 +8,7 @@
 
 namespace inferx {
 
-class TokenizerPool;
+class Engine;
 
 }  // namespace inferx
 
@@ -23,21 +23,21 @@ namespace inferx::server::http {
 using cinatra::coro_http_request;
 using cinatra::coro_http_response;
 
-/// \brief POST /v1/tokenize — the encode path without the engine
+/// \brief POST /v1/tokenize — encode without inference
 ///        (ungated inflight slot: tracked for draining, not
 ///        admission-limited).
 class TokenizeHttpHandler : public HttpHandler {
  public:
-  /// \param tokenizers Prompt-encode pool (must be non-null).
+  /// \param engine Provides prompt encoding (must be non-null).
   /// \param state      Drain coordination (must be non-null).
-  TokenizeHttpHandler(TokenizerPool* tokenizers, ServerState* state);
+  TokenizeHttpHandler(Engine* engine, ServerState* state);
 
   async_simple::coro::Lazy<void> Handle(
       coro_http_request& request,
       coro_http_response& response) override;
 
  private:
-  TokenizerPool* tokenizers_;
+  Engine* engine_;
   ServerState* state_;
 };
 

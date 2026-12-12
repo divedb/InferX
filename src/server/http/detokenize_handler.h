@@ -8,7 +8,7 @@
 
 namespace inferx {
 
-class TokenizerPool;
+class Engine;
 
 }  // namespace inferx
 
@@ -21,16 +21,16 @@ using cinatra::coro_http_response;
 ///        decode tokenizer (decode is fast and needs no queueing).
 class DetokenizeHttpHandler : public HttpHandler {
  public:
-  /// \param tokenizers Provides the per-thread decode instance
+  /// \param engine Provides the per-thread decode instance
   ///                   (must be non-null).
-  explicit DetokenizeHttpHandler(TokenizerPool* tokenizers);
+  explicit DetokenizeHttpHandler(Engine* engine);
 
   async_simple::coro::Lazy<void> Handle(
       coro_http_request& request,
       coro_http_response& response) override;
 
  private:
-  TokenizerPool* tokenizers_;
+  Engine* engine_;
 };
 
 }  // namespace inferx::server::http

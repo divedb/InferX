@@ -1,6 +1,6 @@
 # InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
 
-Step 0–4 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 5–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+Step 0–5 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 6–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
 
 ## 目标与边界
 
@@ -25,7 +25,7 @@ ServeApp
 | InferenceService、FakeInferenceService | 生产路径直连 EngineCore，测试使用可控执行器 | 8–9 |
 | GenerateRequest → Request | Engine 构造一次 Request，按值移动 | 3、6 |
 | server 下的 TokenizerPool、StreamDetokenizer | 由 Engine 使用，代码归入 tokenizer 模块 | 4 |
-| ServeApp 分别管理 pool 和 core | ServeApp 管理 Engine 与 HTTP 生命周期 | 8 |
+| ServeApp 分别管理 pool 和 core | ServeApp 管理 Engine 与 HTTP 生命周期 | 5、8 |
 | EngineCore、EngineLoop | 保留线程外壳与可单测的执行循环 | 全程 |
 
 本轮不改调度策略、KV 布局、CUDA kernel、模型执行和并行策略。保留 EngineLoop 的理由是它已有独立的假执行器测试，合并它对简化调用方没有收益。模型侧 embedding、RPC 和新的 CLI 属于后续功能。
@@ -130,12 +130,18 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 
 ### Step 5 · 增加 Engine 入口和可测试装配
 
-- [ ] 新增 include/inferx/engine/engine.h、src/engine/engine.cc。用私有实现管理 TokenizerPool、当前后端及在途会话。先让生产路径持有 EngineCore，过渡期允许注入旧 fake。
-- [ ] 从 ServeApp::Create 提取引擎创建流程，传入模型、缓存、调度、执行、并行配置和 tokenizer worker/队列参数。端口、鉴权、HTTP 限流等仍由 Server 使用。
-- [ ] 提供词表元数据、编码和解码的窄入口，支持 tokenize/detokenize 路由。为仅 tokenizer 的测试装配保留显式能力判断，避免创建 GPU 资源。
-- [ ] 在 src/engine/CMakeLists.txt 中添加源文件与 inferx::tokenizer 依赖。增加只链接 inferx::engine 的小型调用测试，覆盖创建失败和重复停止。后续步骤逐个接入 Generate 和 Embed。
+- [x] 新增 include/inferx/engine/engine.h、src/engine/engine.cc。用私有实现管理 TokenizerPool、当前后端及在途会话。先让生产路径持有 EngineCore，过渡期允许注入旧 fake。
+- [x] 从 ServeApp::Create 提取引擎创建流程，传入模型、缓存、调度、执行、并行配置和 tokenizer worker/队列参数。端口、鉴权、HTTP 限流等仍由 Server 使用。
+- [x] 提供词表元数据、编码和解码的窄入口，支持 tokenize/detokenize 路由。为仅 tokenizer 的测试装配保留显式能力判断，避免创建 GPU 资源。
+- [x] 在 src/engine/CMakeLists.txt 中添加源文件与 inferx::tokenizer 依赖。增加只链接 inferx::engine 的小型调用测试，覆盖创建失败和重复停止。后续步骤逐个接入 Generate 和 Embed。
 
 **验收**：不链接 inferx_server 也能创建测试 Engine、读词表、编码并关闭。仍可运行原有 HTTP 路由。
+
+**验证记录**（2026-12-12）
+
+- Release 构建和 20 项回归测试通过。engine_test 只声明 inferx::engine 依赖，链接命令中无 inferx_server，连续 20 次通过。覆盖无效参数、仅分词装配、词表、编码与解码、故障通知、排空与重复停止。
+- 为避免同时维护两套装配，提前完成 Step 8 中 ServeApp 与 HandlerDeps 的所有权切换。仅 tokenizer 模式下分词和解码正常，三个推理路由均返回 404。生成与 embedding 协程暂由原服务执行，通过内部 SessionResources 保持池和后端存活。WaitStopped 等待工作线程退出，调用方仍负责运行事件循环以执行已投递的回调。
+- 本地 Qwen3-0.6B 的 5 次测量各完成 64 tokens。首个 SSE 事件耗时中位数 345.8 ms，输出吞吐约 205.5 tokens/s。断连后 50 ms 采样时引擎活跃数及 HTTP 在途数均为 0。
 
 ### Step 6 · 将生成会话迁入 Engine::Generate
 
@@ -208,7 +214,7 @@ ctest --test-dir "$build_dir" -N
 ```sh
 # Step 1、3、9：队列、调度循环、输出、真实提交入口
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
-  -R '^(request|command_queue|output_processor|engine_loop|engine_core|scheduler|scheduler_prefix|scheduler_preempt|scheduler_output|input_batch)_test$'
+  -R '^(engine|request|command_queue|output_processor|engine_loop|engine_core|scheduler|scheduler_prefix|scheduler_preempt|scheduler_output|input_batch)_test$'
 
 # Step 4–7：编码、解码、会话。新测试名在对应步骤注册
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \

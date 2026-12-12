@@ -8,6 +8,7 @@
 
 namespace inferx {
 
+class Engine;
 class EngineCore;
 class TokenizerPool;
 
@@ -29,8 +30,7 @@ namespace inferx::server {
 class ServeApp {
  public:
   /// \brief Builds the app from a resolved configuration (validated
-  ///        here): real tokenizer pool, real engine once
-  ///        EngineCore::Create lands, handlers, routes, frontend.
+  ///        here): engine, handlers, routes and frontend.
   static StatusOr<std::unique_ptr<ServeApp>> Create(
       const ServeConfig& config);
 
@@ -56,9 +56,7 @@ class ServeApp {
   void RequestShutdown();
 
  private:
-  ServeApp(const ServeConfig& config,
-              std::unique_ptr<TokenizerPool> tokenizers,
-              std::unique_ptr<EngineCore> engine);
+  ServeApp(const ServeConfig& config, std::unique_ptr<Engine> engine);
 
   class Impl;
   std::unique_ptr<Impl> impl_;

@@ -8,8 +8,7 @@
 #include "http/embedding_handler.h"
 #include "http/system_handler.h"
 #include "http/tokenize_handler.h"
-#include "server/serving_types.h"
-#include "inferx/tokenizer/tokenizer_pool.h"
+#include "inferx/engine/engine.h"
 
 namespace inferx::server::http {
 
@@ -17,15 +16,14 @@ namespace cin = ::cinatra;
 
 Router BuildRoutes(const HandlerDeps& deps) {
   Router routes;
-  const VocabInfo vocab = deps.tokenizers->vocab_info();
+  const VocabInfo vocab = deps.engine->vocab_info();
 
   // Inference endpoints exist only with an engine behind them;
   // otherwise the routes are absent (404) — an honest answer for a
   // server without that capability (decision F). The handlers are pure
   // protocol adapters; the session logic lives in the services.
-  if (deps.engine != nullptr) {
-    CompletionService completion_service{CompletionService::Deps{
-        deps.tokenizers, deps.engine, vocab}};
+  if (deps.engine->HasInference()) {
+    CompletionService completion_service{SessionResources::From(*deps.engine)};
     CompletionSettings settings{deps.served_model_name,
                                 deps.default_sampling, vocab,
                                 deps.default_completion_max_tokens};
@@ -40,8 +38,7 @@ Router BuildRoutes(const HandlerDeps& deps) {
                std::make_unique<TextCompletionsHttpHandler>(
                    *deps.state, completion_service, settings));
 
-    EmbeddingService embedding_service{EmbeddingService::Deps{
-        deps.tokenizers, deps.engine}};
+    EmbeddingService embedding_service{SessionResources::From(*deps.engine)};
     routes.Add(cin::http_method::POST, "/v1/embeddings",
                /*require_auth=*/true,
                std::make_unique<EmbeddingHttpHandler>(
@@ -51,12 +48,12 @@ Router BuildRoutes(const HandlerDeps& deps) {
   // ---- POST /v1/... --------------------------------------------------
 
   routes.Add(cin::http_method::POST, "/v1/tokenize", /*require_auth=*/true,
-             std::make_unique<TokenizeHttpHandler>(deps.tokenizers,
+             std::make_unique<TokenizeHttpHandler>(deps.engine,
                                                    deps.state));
 
   routes.Add(cin::http_method::POST, "/v1/detokenize",
              /*require_auth=*/true,
-             std::make_unique<DetokenizeHttpHandler>(deps.tokenizers));
+             std::make_unique<DetokenizeHttpHandler>(deps.engine));
 
   // ---- GET -----------------------------------------------------------
 

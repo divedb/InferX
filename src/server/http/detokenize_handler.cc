@@ -1,16 +1,18 @@
 #include "http/detokenize_handler.h"
 
+#include <utility>
+
 #include "http/openai_format.h"
 #include "http/respond.h"
 #include "server/serving_types.h"
-#include "inferx/tokenizer/tokenizer_pool.h"
+#include "inferx/engine/engine.h"
 
 namespace inferx::server::http {
 
 namespace cin = ::cinatra;
 
-DetokenizeHttpHandler::DetokenizeHttpHandler(TokenizerPool* tokenizers)
-    : tokenizers_(tokenizers) {}
+DetokenizeHttpHandler::DetokenizeHttpHandler(Engine* engine)
+    : engine_(engine) {}
 
 async_simple::coro::Lazy<void> DetokenizeHttpHandler::Handle(
     coro_http_request& request, coro_http_response& response) {
@@ -19,15 +21,13 @@ async_simple::coro::Lazy<void> DetokenizeHttpHandler::Handle(
     SetError(response, cin::status_type::bad_request, rpc.status());
     co_return;
   }
-  auto tokenizer = tokenizers_->DecodeTokenizerForCurrentThread();
-  if (!tokenizer.ok()) {
-    SetError(response, cin::status_type::internal_server_error,
-             tokenizer.status());
+  auto text = engine_->Decode(rpc->tokens);
+  if (!text.ok()) {
+    SetError(response, cin::status_type::internal_server_error, text.status());
     co_return;
   }
   DetokenizeResult result;
-  result.text =
-      (*tokenizer)->Decode(rpc->tokens, /*skip_special_tokens=*/true);
+  result.text = std::move(*text);
   SetJson(response, cin::status_type::ok,
           openai::FormatDetokenizeResponse(result));
   co_return;

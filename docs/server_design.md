@@ -7,8 +7,9 @@ render the response. The handler owns the slot until it finishes consuming
 the session and writing the response. The serving core
 (`CompletionService` and `EmbeddingService`) prepares prompts, submits
 requests and processes engine events. Its coroutines keep per-request
-state such as the engine stream and token counters. The engine
-(`InferenceService` and `EngineCore`) executes generation.
+state such as the engine stream and token counters. `Engine` owns
+the tokenizer pool and the backend.
+`EngineCore` executes generation through the scheduler and model runner.
 
 ```
    HTTP handler              serving core (session coroutine)      engine
@@ -39,7 +40,7 @@ state such as the engine stream and token counters. The engine
 
 - Handlers own HTTP admission and translate between OpenAI JSON and
   protocol-neutral events. Sessions (encoding, submission, the token pump)
-  are serving-core coroutines; the engine sees only token IDs.
+  run as serving-core coroutines. EngineCore sees only token IDs.
 - Async boundaries are `co_await` on small awaiters (`EncodeAwaitable`,
   `EventStream::Next`) that resume the caller on its own event loop via
   `TaskPoster`. Workers stay plain callback-driven threads — encode
@@ -153,11 +154,18 @@ class TokenizerPool {
 
 ---
 
-## 4. InferenceService / EngineCore / RequestStream
+## 4. Engine and the token stream
 
-The engine owns its client API (public headers in
-`include/inferx/engine/`, the adapter in `src/engine/`): the serving
-stack sees only these. `request_stream.h` defines `StreamEvent` and
+The public entry point in `include/inferx/engine/engine.h` accepts model,
+cache, scheduling, execution and parallel settings plus the tokenizer
+worker count and queue limit. It exposes `vocab_info()`, `EncodeAsync`
+and `Decode`. The caller supplies a TaskPoster for encoding and keeps
+its event loop alive until posted continuations finish. `WaitStopped`
+joins the pool and backend workers. It cannot drive the caller's loop.
+
+During the migration, the two session services copy `SessionResources`
+into their coroutine frames to retain the pool and backend while suspended.
+`request_stream.h` defines `StreamEvent` and
 aliases the generic delivery machinery — `EventStream`/
 `EventStreamProducer` in `inferx/core/event_stream.h` — into
 `RequestStream`. The caller constructs a move-only `Request` after encoding
@@ -448,7 +456,7 @@ Phase 4: Engine   — ServeApp::Run, after the frontend drain:
 ## 10. Composition Root (`ServeApp`, `RunServe`)
 
 `RunServe` is a thin wrapper; the assembly lives in
-`serve_app.{h,cc}` (Step 4):
+`serve_app.{h,cc}`:
 
 ```cpp
 Status RunServe(const ServeConfig& config) {
@@ -457,20 +465,19 @@ Status RunServe(const ServeConfig& config) {
 }
 ```
 
-`ServeApp::Create` validates the config, builds the tokenizer pool,
-the engine (until the integration lands: none — completion routes stay
-unregistered), and hands everything to `BuildRoutes` + `HttpServer`.
-`Impl` members are declared in construction order so destruction runs
-in reverse (frontend → state → engine → tokenizer pool), and the engine
-failure hook is wired:
+`ServeApp::Create` validates the config and calls `Engine::Create` before
+building the routes and HTTP frontend. HTTP settings stay in the server.
+`BuildRoutes` checks `Engine::HasInference()` before registering text,
+chat and embedding endpoints. Tests can inject a pool with a null backend
+to exercise tokenization and system endpoints without a GPU.
+
+The engine failure hook requests a frontend drain from the engine thread.
 
 ```cpp
-if (engine_) {
-  engine_->SetFailureHook([this](Status status) {
-    INFERX_LOG(ERROR) << "engine failure; draining the frontend: " << status;
-    RequestShutdown();
-  });
-}
+engine_->SetFailureHook([this](Status status) {
+  INFERX_LOG(ERROR) << "engine failure; draining the frontend: " << status;
+  RequestShutdown();
+});
 ```
 
 `Run()` blocks in the frontend through the drain, then stops the engine
@@ -488,6 +495,7 @@ include/inferx/tokenizer/
   stream_detokenizer.h          // incremental text decoding
   vocab_info.h                  // vocabulary metadata
 include/inferx/engine/
+  engine.h                      // creation, tokenization and lifecycle
   session_types.h               // generation and embedding input and output
   request_stream.h              // engine token events
   inference_service.h           // submission boundary
@@ -519,9 +527,8 @@ include/inferx/server/serve.h    // ServeConfig + RunServe declaration.
 ```
 
 ```
-http/ ──► TokenizerPool ──► Tokenizer (inferx::tokenizer)
-   └───► InferenceService/EngineCore (inferx::engine client API)
-              └───► Scheduler (exclusive owner after admission)
+http/ ──► Engine ──► TokenizerPool ──► Tokenizer
+             └────► EngineCore ──► Scheduler
 ```
 
 - `inferx::tokenizer` has no link dependency on the engine or server.

@@ -62,10 +62,16 @@ TokenizerPool::TokenizerPool(
       decode_factory_(std::move(factory)) {}
 
 TokenizerPool::~TokenizerPool() {
-  {
-    absl::MutexLock lock(mu_);
-    stopped_ = true;
-  }
+  RequestStop();
+  WaitStopped();
+}
+
+void TokenizerPool::RequestStop() {
+  absl::MutexLock lock(mu_);
+  stopped_ = true;
+}
+
+void TokenizerPool::WaitStopped() {
   for (auto& worker : workers_) {
     if (worker.joinable()) worker.join();
   }
@@ -138,6 +144,7 @@ TokenizerPool::DecodeTokenizerForCurrentThread() {
   const auto thread = std::this_thread::get_id();
   {
     absl::MutexLock lock(mu_);
+    if (stopped_) return FailedPreconditionError("tokenizer pool: shutting down");
     if (auto it = decoders_.find(thread); it != decoders_.end()) {
       return it->second;
     }

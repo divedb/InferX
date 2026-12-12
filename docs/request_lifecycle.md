@@ -4,6 +4,10 @@
 覆盖两条时序（流式与非流式）、引擎单步细节、背压与取消路径。
 代码位置标注在行内，便于对照。
 
+启动时，ServeApp 创建 Engine，由 Engine 管理 TokenizerPool 和 EngineCore。
+当前 CompletionService 和 EmbeddingService 的协程持有这两个组件的共享引用。
+独立分词接口直接调用 Engine::EncodeAsync 和 Engine::Decode。
+
 ## 1. 全景时序图
 
 ```mermaid

@@ -9,8 +9,7 @@
 
 namespace inferx {
 
-class InferenceService;
-class TokenizerPool;
+class Engine;
 
 }  // namespace inferx
 
@@ -26,11 +25,8 @@ namespace inferx::server::http {
 ///        handlers: the collaborators each of them requires, gathered
 ///        by the composition root.
 struct HandlerDeps {
-  /// Prompt-encode pool plus per-thread decode (must be non-null).
-  TokenizerPool* tokenizers = nullptr;
-  /// Inference service; null → the completion/embedding routes are not
-  /// registered (404) while tokenize/models/health keep serving.
-  InferenceService* engine = nullptr;
+  /// Required even for tokenizer-only deployments.
+  Engine* engine = nullptr;
   /// Drain phase + in-flight accounting (must be non-null).
   ServerState* state = nullptr;
   /// Name reported by /v1/models and responses.

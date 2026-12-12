@@ -94,7 +94,7 @@ async_simple::coro::Lazy<void> RunSession(
 
 }  // namespace
 
-EmbeddingService::EmbeddingService(Deps deps) : deps_(deps) {}
+EmbeddingService::EmbeddingService(Deps deps) : deps_(std::move(deps)) {}
 
 EmbeddingStream EmbeddingService::StartSession(EmbeddingInput request,
                                                TaskPoster poster) {

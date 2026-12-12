@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "inferx/core/logging.h"
+#include "inferx/engine/engine.h"
 #include "inferx/engine/engine_core.h"
 #include "server/http/http_server.h"
 #include "server/http/routes.h"
@@ -14,64 +15,47 @@ namespace inferx::server {
 
 class ServeApp::Impl {
  public:
-  Impl(const ServeConfig& config, std::unique_ptr<TokenizerPool> tokenizers,
-       std::unique_ptr<EngineCore> engine);
+  Impl(const ServeConfig& config, std::unique_ptr<Engine> engine);
+  ~Impl() { StopEngine(); }
 
   Status Run();
   void RequestShutdown();
 
  private:
-  // Declaration order is construction order; destruction runs in
-  // reverse: the frontend first (drains and stops the IO loop), then
-  // the shared state, the engine, and finally the tokenizer pool.
-  const ServeConfig config_;
-  std::unique_ptr<TokenizerPool> tokenizers_;
-  std::unique_ptr<EngineCore> engine_;
+  void StopEngine() {
+    engine_->RequestStop();
+    engine_->WaitStopped();
+  }
+
+  std::unique_ptr<Engine> engine_;
   ServerState state_;
   std::unique_ptr<http::HttpServer> http_server_;
 };
 
-ServeApp::Impl::Impl(const ServeConfig& config,
-                        std::unique_ptr<TokenizerPool> tokenizers,
-                        std::unique_ptr<EngineCore> engine)
-    : config_(config),
-      tokenizers_(std::move(tokenizers)),
-      engine_(std::move(engine)),
-      state_(config_.server.max_inflight_requests) {
+ServeApp::Impl::Impl(const ServeConfig& config, std::unique_ptr<Engine> engine)
+    : engine_(std::move(engine)),
+      state_(config.server.max_inflight_requests) {
   http::HandlerDeps deps;
-  deps.tokenizers = tokenizers_.get();
-  deps.engine = engine_.get();  // Null → completion routes unregistered.
+  deps.engine = engine_.get();
   deps.state = &state_;
-  deps.served_model_name = config_.model.ServedName();
-  deps.default_sampling = config_.default_sampling;
+  deps.served_model_name = config.model.ServedName();
+  deps.default_sampling = config.default_sampling;
   deps.default_completion_max_tokens =
-      config_.server.default_completion_max_tokens;
+      config.server.default_completion_max_tokens;
   http_server_ = std::make_unique<http::HttpServer>(
-      config_.server, http::BuildRoutes(deps), state_);
+      config.server, http::BuildRoutes(deps), state_);
 
-  // Engine failure → frontend drain: the engine thread invokes this
-  // once on a fatal error; RequestShutdown rejects new work, waits for
-  // in-flight requests, and stops the accept loop. The engine must be
-  // stopped (RequestStop/WaitStopped in Run) before the stack unwinds,
-  // so the hook never races teardown.
-  if (engine_) {
-    engine_->SetFailureHook([this](Status status) {
-      INFERX_LOG(ERROR) << "engine failure; draining the frontend: "
-                        << status;
-      RequestShutdown();
-    });
-  }
+  // StopEngine joins the loop before the captured frontend is destroyed.
+  engine_->SetFailureHook([this](Status status) {
+    INFERX_LOG(ERROR) << "engine failure; draining the frontend: " << status;
+    RequestShutdown();
+  });
 }
 
 Status ServeApp::Impl::Run() {
-  INFERX_RETURN_IF_ERROR(http_server_->Run());
-  // Frontend drained: stop the engine loop and join its thread before
-  // the components unwind in reverse construction order (§9 Phase 4).
-  if (engine_) {
-    engine_->RequestStop();
-    engine_->WaitStopped();
-  }
-  return OkStatus();
+  Status status = http_server_->Run();
+  StopEngine();
+  return status;
 }
 
 void ServeApp::Impl::RequestShutdown() {
@@ -84,39 +68,25 @@ StatusOr<std::unique_ptr<ServeApp>> ServeApp::Create(
   INFERX_LOG(INFO) << "inferx serve: model=" << config.model.model_dir
                    << " served_as=" << config.model.ServedName();
 
-  // 1. Tokenizer pool: prompt-encode workers plus per-IO-thread decode
-  //    instances, all loaded from the resolved tokenizer directory.
   INFERX_ASSIGN_OR_RETURN(
-      auto tokenizers,
-      TokenizerPool::Create(config.model, config.server.tokenizer_workers,
-                            config.server.tokenizer_queue_limit));
-
-  // 2. Engine core: the engine thread (model load, KV pool, warm-up)
-  //    running the command-queue loop (docs/design_review.md §5.2).
-  //    The completion/embedding routes register against it below.
-  INFERX_ASSIGN_OR_RETURN(
-      auto engine, EngineCore::Create(config.model, config.cache,
-                                       config.scheduler, config.execution,
-                                       config.parallel));
-
-  return CreateForTest(config, std::move(tokenizers), std::move(engine));
+      auto engine, Engine::Create(config.model, config.cache, config.scheduler,
+                                  config.execution, config.parallel,
+                                  config.server.tokenizer_workers,
+                                  config.server.tokenizer_queue_limit));
+  return std::unique_ptr<ServeApp>(new ServeApp(config, std::move(engine)));
 }
 
 StatusOr<std::unique_ptr<ServeApp>> ServeApp::CreateForTest(
     const ServeConfig& config, std::unique_ptr<TokenizerPool> tokenizers,
     std::unique_ptr<EngineCore> engine) {
-  if (tokenizers == nullptr) {
-    return InvalidArgumentError("ServeApp: tokenizer pool is required");
-  }
-  return StatusOr<std::unique_ptr<ServeApp>>(std::unique_ptr<ServeApp>(
-      new ServeApp(config, std::move(tokenizers), std::move(engine))));
+  INFERX_ASSIGN_OR_RETURN(
+      auto test_engine,
+      Engine::CreateForTest(std::move(tokenizers), std::move(engine)));
+  return std::unique_ptr<ServeApp>(new ServeApp(config, std::move(test_engine)));
 }
 
-ServeApp::ServeApp(const ServeConfig& config,
-                         std::unique_ptr<TokenizerPool> tokenizers,
-                         std::unique_ptr<EngineCore> engine)
-    : impl_(std::make_unique<Impl>(config, std::move(tokenizers),
-                                   std::move(engine))) {}
+ServeApp::ServeApp(const ServeConfig& config, std::unique_ptr<Engine> engine)
+    : impl_(std::make_unique<Impl>(config, std::move(engine))) {}
 
 ServeApp::~ServeApp() = default;
 

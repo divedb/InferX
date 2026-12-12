@@ -142,7 +142,7 @@ async_simple::coro::Lazy<void> RunSession(
 
 }  // namespace
 
-CompletionService::CompletionService(Deps deps) : deps_(deps) {}
+CompletionService::CompletionService(Deps deps) : deps_(std::move(deps)) {}
 
 CompletionStream CompletionService::StartSession(GenerationInput request,
                                                  TaskPoster poster) {

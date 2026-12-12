@@ -17,7 +17,7 @@
 #include "server/http/http_server.h"
 #include "server/http/routes.h"
 #include "server/server_state.h"
-#include "inferx/tokenizer/tokenizer_pool.h"
+#include "inferx/engine/engine.h"
 #include "ylt/coro_http/coro_http_client.hpp"
 
 // End-to-end tests over the real coro_http frontend: a HttpServer backed
@@ -73,12 +73,12 @@ class HttpServerTest : public ::testing::Test {
     auto pool = TokenizerPool::CreateForTest(
         {std::make_shared<FakeTokenizer>()}, QueueLimit());
     ASSERT_TRUE(pool.ok()) << pool.status();
-    pool_ = std::move(*pool);
-    engine_ = MakeEngine();
+    auto engine = Engine::CreateForTest(std::move(*pool), MakeEngine());
+    ASSERT_TRUE(engine.ok()) << engine.status();
+    engine_ = std::move(*engine);
     ServerConfig config = TestConfig(kPort);
     state_ = std::make_unique<ServerState>(config.max_inflight_requests);
     http::HandlerDeps deps;
-    deps.tokenizers = pool_.get();
     deps.engine = engine_.get();
     deps.state = state_.get();
     deps.served_model_name = "test-model";
@@ -97,7 +97,6 @@ class HttpServerTest : public ::testing::Test {
     server_.reset();
     engine_.reset();
     state_.reset();
-    pool_.reset();
   }
 
   HttpResult Get(const std::string& path,
@@ -157,8 +156,7 @@ class HttpServerTest : public ::testing::Test {
 
   static constexpr std::uint16_t kPort = 18091;
 
-  std::unique_ptr<TokenizerPool> pool_;
-  std::unique_ptr<FakeInferenceService> engine_;
+  std::unique_ptr<Engine> engine_;
   std::unique_ptr<ServerState> state_;
   std::unique_ptr<http::HttpServer> server_;
   std::thread serve_thread_;
@@ -457,8 +455,9 @@ TEST_F(HttpServerTest, CompletionWithoutEngineAnswers404) {
   ServerConfig config = TestConfig(kPort + 2);
   ServerState state{config.max_inflight_requests};
   http::HandlerDeps deps;
-  deps.tokenizers = pool->get();
-  deps.engine = nullptr;
+  auto engine = Engine::CreateForTest(std::move(*pool), nullptr);
+  ASSERT_TRUE(engine.ok()) << engine.status();
+  deps.engine = engine->get();
   deps.state = &state;
   deps.served_model_name = "test-model";
   deps.default_completion_max_tokens =
@@ -489,6 +488,9 @@ TEST_F(HttpServerTest, CompletionWithoutEngineAnswers404) {
   EXPECT_EQ(GetFrom(base, "/v1/models").status, 200);
   EXPECT_EQ(PostTo(base, "/v1/tokenize", R"({"text":"ab"})").status, 200);
 
+  EXPECT_EQ(PostTo(base, "/v1/detokenize", R"({"tokens":[97,98]})").status,
+            200);
+
   bare.Shutdown();
   serve.join();
 }
@@ -507,8 +509,9 @@ TEST_F(HttpServerTest, BearerAuthRejectsAndAccepts) {
   config.api.api_keys = {"secret-key"};
   ServerState state{config.max_inflight_requests};
   http::HandlerDeps deps;
-  deps.tokenizers = pool->get();
-  deps.engine = nullptr;
+  auto engine = Engine::CreateForTest(std::move(*pool), nullptr);
+  ASSERT_TRUE(engine.ok()) << engine.status();
+  deps.engine = engine->get();
   deps.state = &state;
   deps.served_model_name = "test-model";
   deps.default_completion_max_tokens =
