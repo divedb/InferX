@@ -14,7 +14,7 @@
 #include "openai_format.h"
 #include "respond.h"
 #include "task_poster.h"
-#include "server/completion_service.h"
+#include "inferx/engine/engine.h"
 #include "server/server_state.h"
 #include "server/serving_types.h"
 
@@ -28,7 +28,7 @@ namespace cin = ::cinatra;
 
 /// \brief Protocol-side completion settings: what the handler needs to
 ///        assemble and format requests. The session logic lives in
-///        CompletionService (docs/server_design.md §5.5).
+///        Engine (docs/server_design.md §5.5).
 struct CompletionSettings {
   /// Name reported in responses when the request omits `model`.
   std::string served_model_name;
@@ -91,16 +91,16 @@ StatusOr<Rpc> ParseRpc(std::string_view body) {
 // The endpoint handlers.
 
 /// \brief /v1/chat/completions and /v1/completions, one class template:
-///        an HTTP adapter over CompletionService — validate the
+///        an HTTP adapter over Engine — validate the
 ///        RPC, admit the session, render events as SSE frames or a
-///        buffered JSON response. The service handles encoding,
+///        buffered JSON response. The engine handles encoding,
 ///        submission and token delivery.
 template <typename Rpc>
 class CompletionHttpHandler : public HttpHandler {
  public:
-  CompletionHttpHandler(ServerState& state, CompletionService service,
+  CompletionHttpHandler(ServerState& state, Engine& engine,
                         CompletionSettings settings)
-      : state_(state), service_(std::move(service)), settings_(std::move(settings)) {}
+      : state_(state), engine_(engine), settings_(std::move(settings)) {}
 
   async_simple::coro::Lazy<void> Handle(
       coro_http_request& request,
@@ -108,7 +108,7 @@ class CompletionHttpHandler : public HttpHandler {
 
  private:
   ServerState& state_;
-  CompletionService service_;
+  Engine& engine_;
   CompletionSettings settings_;
 };
 
@@ -162,8 +162,7 @@ async_simple::coro::Lazy<void> CompletionHttpHandler<Rpc>::Handle(
       rpc->model.empty() ? settings_.served_model_name : rpc->model;
 
   TaskPoster poster = MakeTaskPoster(request.get_conn());
-  CompletionStream stream = service_.StartSession(std::move(completion),
-                                                  poster);
+  CompletionStream stream = engine_.Generate(std::move(completion), poster);
 
   // 4. Consume: the session's events drive everything after here.
   RequestMeta meta;

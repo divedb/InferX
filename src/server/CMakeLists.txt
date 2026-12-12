@@ -5,7 +5,6 @@ inferx_add_library(
     serve.cc
     server_state.cc
     serve_app.cc
-    completion_service.cc
     embedding_service.cc
     http/openai_format.cc
     http/http_server.cc

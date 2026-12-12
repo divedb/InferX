@@ -5,7 +5,7 @@
 代码位置标注在行内，便于对照。
 
 启动时，ServeApp 创建 Engine，由 Engine 管理 TokenizerPool 和 EngineCore。
-当前 CompletionService 和 EmbeddingService 的协程持有这两个组件的共享引用。
+当前 Engine::Generate 和 EmbeddingService 的协程持有这两个组件的共享引用。
 独立分词接口直接调用 Engine::EncodeAsync 和 Engine::Decode。
 
 ## 1. 全景时序图
@@ -15,7 +15,7 @@ sequenceDiagram
     autonumber
     participant C as Client
     participant H as HttpServer IO线程<br/>CompletionHttpHandler
-    participant S as CompletionService<br/>(session协程)
+    participant S as Engine::Generate<br/>(session协程)
     participant T as TokenizerPool<br/>(worker线程)
     participant Q as EngineCommandQueue
     participant E as EngineLoop线程<br/>Scheduler+ModelRunner
@@ -29,7 +29,8 @@ sequenceDiagram
     break 准入失败
         H-->>C: 503 + Retry-After
     end
-    H->>S: StartSession(GenerationInput, poster)
+    H->>S: Generate(GenerationInput, poster)
+    S->>S: 校验输入互斥、采样参数和词表范围
     S->>T: co_await EncodeAsync<br/>(chat模板渲染 或 裸prompt)
     T-->>S: prompt_tokens
     break 消费者已取消
@@ -39,7 +40,12 @@ sequenceDiagram
     S->>S: AllocateId，移动 prompt 和采样参数构造 Request
     S->>Q: engine->Submit(std::move(request), poster)<br/>= Push SubmitCommand (唤醒引擎线程)
     Q-->>S: RequestStream (engine->Next() 的消费端)
-    S-->>H: kStarted (id/model/created)
+    S->>S: 获取当前调用线程的解码器
+    break 解码器初始化失败
+        S->>P: Cancel()
+        S-->>H: kTerminal(kEngine)
+    end
+    S-->>H: kStarted (id/created)
     alt stream=true
         H->>C: chunked headers: text/event-stream
     end
@@ -132,9 +138,9 @@ drain hook 在消费者线程触发，所以 resume 必须走命令队列回到�
 |---|---|---|
 | 解析/参数失败 | ParseRpc / BuildSamplingParams | 直接 400，不进 session |
 | 准入失败 | Guard 未获槽位（过载或 draining） | HTTP handler 直接返回 503 + Retry-After，不创建会话 |
-| 编码失败 | TokenizerPool 队列满 / 模板错 | kTerminal(kEncode) → 500 |
+| 编码失败 | TokenizerPool 队列满 / 模板错 | kTerminal(kEncode) → 队列满 503，其他 400 |
 | 上下文超长 | prompt+max_tokens > model_max_len | kTerminal(kContextLength) → 400 |
-| 提交失败 | 命令队列满 / 引擎停机 | kTerminal(kEngine) → 503 |
+| 提交失败 | 命令队列满 / 引擎停机 | kTerminal(kEngine) → 资源耗尽 429，不可用 503 |
 | 客户端断连 | write_chunked 返回 false | `stream.Cancel()` → abort hook →<br/>`RequestStream::Cancel()` → CancelCommand →<br/>Scheduler.AbortRequests → kAborted terminal |
 | 引擎内部错 | ExecuteModel/UpdateFromOutput 失败 | fatal → FireFailure + 所有存活流 DeliverError |
 | stream 提前终结 | prologue 阶段 terminal | 头未提交 → 干净 HTTP 错误码（非 SSE） |

@@ -6,7 +6,7 @@
 
 #include "async_simple/coro/Lazy.h"
 #include "inferx/engine/request_stream.h"
-#include "server/serving_types.h"
+#include "inferx/core/time.h"
 
 namespace inferx::server {
 

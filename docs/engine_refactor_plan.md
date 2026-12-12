@@ -1,6 +1,6 @@
 # InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
 
-Step 0–5 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 6–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+Step 0–6 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 7–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
 
 ## 目标与边界
 
@@ -145,12 +145,19 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 
 ### Step 6 · 将生成会话迁入 Engine::Generate
 
-- [ ] 将 completion_service.cc 中的 RunSession 移入 src/engine/generation.cc。过渡期生成与 embedding 都调用同一个后端的 AllocateId，避免碰撞。Step 9 再将分配器整体迁入 Engine。
-- [ ] 按原顺序执行聊天模板或普通编码、长度检查、构造 Request、提交、Started、增量解码、Flush、终态。保留普通文本与聊天对 special tokens 的区别。校验来自非 HTTP 调用方的参数。
-- [ ] 在协程帧中保持取消状态、解码器、计数和输出 producer。检查解码器初始化失败路径，确保不会静默返回成功的空文本。若改变原有错误行为，单独提交并补测试。
-- [ ] 让 CompletionService 临时薄转发到 Engine::Generate，或在同一提交直接切换两个 completion handler。对照旧实现的首事件、文本拼接、finish_reason、usage 和错误阶段。
+- [x] 将 completion_service.cc 中的 RunSession 移入 src/engine/generation.cc。过渡期生成与 embedding 都调用同一个后端的 AllocateId，避免碰撞。Step 9 再将分配器整体迁入 Engine。
+- [x] 按原顺序执行聊天模板或普通编码、长度检查、构造 Request、提交、Started、增量解码、Flush、终态。保留普通文本与聊天对 special tokens 的区别。校验来自非 HTTP 调用方的参数。
+- [x] 在协程帧中保持取消状态、解码器、计数和输出 producer。检查解码器初始化失败路径，确保不会静默返回成功的空文本。若改变原有错误行为，单独提交并补测试。
+- [x] 让 CompletionService 临时薄转发到 Engine::Generate，或在同一提交直接切换两个 completion handler。对照旧实现的首事件、文本拼接、finish_reason、usage 和错误阶段。
 
 **验收**：一个不启动 HTTP 的测试能完成文本与聊天生成。验证非法输入、上下文恰好达到上限及超出一个 token、空输出、跨批 UTF-8、多批 token、流消费中断。
+
+**验证记录**（2026-12-12）
+
+- 解码器初始化失败的修复单独提交为 `4534bd2`。现在会取消后端流，并在 kStarted 前发送 kEngine 错误终态。
+- 两个 completion handler 直接调用 Engine::Generate，已移除 CompletionService。生成和 embedding 共用后端 ID 分配器。调用方须提供有效的 TaskPoster::post，维持事件循环直到会话结束。
+- Release 构建和 21 项相关测试通过。engine_generation_test 不链接 server，13 个用例覆盖文本和聊天、参数及词表范围、上下文边界、空输出、跨批 UTF-8、Flush、错误和取消。生成及 embedding 测试各连续通过 20 次。
+- 本地 Qwen3-0.6B 探针的 5 次测量各完成 64 tokens。首个 SSE 事件耗时中位数 352.7 ms，输出吞吐约 206.3 tokens/s。断连后引擎主动中止请求，50 ms 采样时引擎活跃数及 HTTP 在途数均为 0。
 
 ### Step 7 · 将 embedding 会话迁入 Engine::Embed
 
@@ -218,7 +225,7 @@ ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
 
 # Step 4–7：编码、解码、会话。新测试名在对应步骤注册
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
-  -R '^(session_types|hf_tokenizer|chat_template|stream_detokenizer|tokenizer_pool|encode_awaiter|completion_service|engine_generation|engine_embedding)_test$'
+  -R '^(session_types|hf_tokenizer|chat_template|stream_detokenizer|tokenizer_pool|encode_awaiter|embedding_service|engine_generation|engine_embedding)_test$'
 
 # Step 2、8：需要允许进程监听本机回环地址
 ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \

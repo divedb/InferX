@@ -32,11 +32,9 @@ inferx_add_test(
   LABELS unit
 )
 
-# CompletionService sessions over fake tokenizers/engines — no HTTP, no
-# GPU: the serving-core test seam.
 inferx_add_test(
-  NAME completion_service_test
-  SRCS completion_service_test.cc
-  DEPS inferx::server inferx::yalantinglibs
+  NAME embedding_service_test
+  SRCS embedding_service_test.cc
+  DEPS inferx::server
   LABELS unit
 )

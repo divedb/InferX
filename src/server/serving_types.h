@@ -1,7 +1,6 @@
 #ifndef INFERX_SERVER_SERVING_TYPES_H_
 #define INFERX_SERVER_SERVING_TYPES_H_
 
-#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -45,14 +44,6 @@ struct RequestMeta {
   std::string model;
   std::int64_t created = 0;
 };
-
-/// \brief Wall-clock seconds since the epoch (response `created`
-///        fields).
-inline std::int64_t NowUnixSeconds() {
-  return std::chrono::duration_cast<std::chrono::seconds>(
-             std::chrono::system_clock::now().time_since_epoch())
-      .count();
-}
 
 }  // namespace inferx::server
 

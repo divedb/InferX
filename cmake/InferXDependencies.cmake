@@ -80,6 +80,13 @@ add_subdirectory("${PROJECT_SOURCE_DIR}/third_party/rapidfuzz"
 # HTTP transport for `inferx serve` via coro_http (cinatra + coro_io +
 # async_simple). Header-only; asio and async_simple are vendored inside
 # the checkout, so three include roots + pthread/dl are all it takes.
+# Sessions need only the coroutine runtime, without HTTP or asio headers.
+add_library(inferx_async_simple INTERFACE)
+target_include_directories(inferx_async_simple INTERFACE
+  "${PROJECT_SOURCE_DIR}/third_party/yalantinglibs/include/ylt/thirdparty")
+target_link_libraries(inferx_async_simple INTERFACE Threads::Threads ${CMAKE_DL_LIBS})
+add_library(inferx::async_simple ALIAS inferx_async_simple)
+
 add_library(inferx_yalantinglibs INTERFACE)
 target_include_directories(inferx_yalantinglibs INTERFACE
   "${PROJECT_SOURCE_DIR}/third_party/yalantinglibs/include"

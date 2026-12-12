@@ -7,7 +7,7 @@
 #include "http/openai_format.h"
 #include "http/respond.h"
 #include "server/server_state.h"
-#include "server/serving_types.h"
+#include "inferx/core/time.h"
 
 namespace inferx::server::http {
 

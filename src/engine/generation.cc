@@ -1,17 +1,38 @@
-#include "server/completion_service.h"
+#include "inferx/engine/engine.h"
 
 #include <memory>
 #include <utility>
-#include <vector>
 
 #include "async_simple/coro/Lazy.h"
+#include "engine/session_resources.h"
+#include "inferx/core/time.h"
 #include "inferx/engine/request_stream.h"
 #include "inferx/tokenizer/stream_detokenizer.h"
-#include "server/serving_types.h"
 
-namespace inferx::server {
-
+namespace inferx {
 namespace {
+
+Status ValidateInput(const GenerationInput& input, TokenId max_id) {
+  if (input.prompt.empty() == input.messages_json.empty()) {
+    return InvalidArgumentError("provide exactly one of prompt and messages_json");
+  }
+  if (!input.messages_json.empty() && input.chat_options.continue_final_message &&
+      input.chat_options.add_generation_prompt) {
+    return InvalidArgumentError("cannot continue a message and add a generation prompt");
+  }
+  const auto& sampling = input.sampling;
+  INFERX_RETURN_IF_ERROR(sampling.Validate());
+  for (TokenId id : sampling.stop_token_ids) {
+    if (id > max_id) return InvalidArgumentError("stop token outside vocabulary");
+  }
+  for (TokenId id : sampling.allowed_token_ids) {
+    if (id > max_id) return InvalidArgumentError("allowed token outside vocabulary");
+  }
+  for (const auto& [id, bias] : sampling.logit_bias) {
+    if (id > max_id) return InvalidArgumentError("logit bias outside vocabulary");
+  }
+  return OkStatus();
+}
 
 void FailSession(EventStreamProducer<CompletionEvent>& producer,
                   SessionFailurePhase phase, Status error) {
@@ -23,8 +44,24 @@ void FailSession(EventStreamProducer<CompletionEvent>& producer,
 }
 
 async_simple::coro::Lazy<void> RunSession(
-    CompletionService::Deps deps, GenerationInput request,
+    SessionResources deps, GenerationInput request,
     EventStreamProducer<CompletionEvent> producer, TaskPoster poster) {
+  if (!deps.engine) {
+    FailSession(producer, SessionFailurePhase::kEngine,
+                FailedPreconditionError("inference backend is unavailable"));
+    co_return;
+  }
+  if (!poster.post) {
+    FailSession(producer, SessionFailurePhase::kEncode,
+                InvalidArgumentError("generation requires a task poster"));
+    co_return;
+  }
+  if (auto status = ValidateInput(request, deps.vocab.max_token_id);
+      !status.ok()) {
+    FailSession(producer, SessionFailurePhase::kEncode, std::move(status));
+    co_return;
+  }
+
   // 1. Encode: chat renders the template (no special tokens), plain
   //    prompts add them. Suspends until a pool worker finishes.
   EncodeJob job;
@@ -46,6 +83,12 @@ async_simple::coro::Lazy<void> RunSession(
   if (!prompt_tokens.ok()) {
     FailSession(producer, SessionFailurePhase::kEncode,
                 prompt_tokens.status());
+    co_return;
+  }
+
+  if (prompt_tokens->empty()) {
+    FailSession(producer, SessionFailurePhase::kEncode,
+                InvalidArgumentError("prompt encoded to zero tokens"));
     co_return;
   }
 
@@ -77,21 +120,21 @@ async_simple::coro::Lazy<void> RunSession(
                 submitted.status());
     co_return;
   }
-  auto engine = std::make_shared<RequestStream>(std::move(*submitted));
+  auto tokens = std::make_shared<RequestStream>(std::move(*submitted));
 
   // Also forwards cancellation that raced with Submit.
-  producer.SetAbortHook([engine] { engine->Cancel(); });
+  producer.SetAbortHook([tokens] { tokens->Cancel(); });
 
-  // Resolve the decoder before the caller commits streaming headers.
+  // A failed decoder must produce a terminal error before kStarted.
   auto tokenizer = deps.tokenizers->DecodeTokenizerForCurrentThread();
   if (!tokenizer.ok()) {
-    engine->Cancel();
+    tokens->Cancel();
     FailSession(producer, SessionFailurePhase::kEngine, tokenizer.status());
     co_return;
   }
   StreamDetokenizer detok(std::move(*tokenizer));
 
-  // 4. Started: the handler may commit streaming headers now.
+  // The caller can now consume text deltas.
   CompletionEvent started;
   started.kind = CompletionEvent::Kind::kStarted;
   started.request_id = id;
@@ -103,7 +146,7 @@ async_simple::coro::Lazy<void> RunSession(
   //    holds split UTF-8 tails across batches (docs/design_review.md
   //    §5.6).
   std::uint32_t completion_tokens = 0;
-  while (auto engine_event = co_await engine->Next()) {
+  while (auto engine_event = co_await tokens->Next()) {
     if (engine_event->terminal) {
       // A token limit can leave a partial UTF-8 character.
       if (std::string tail = detok.Flush(); !tail.empty()) {
@@ -138,15 +181,18 @@ async_simple::coro::Lazy<void> RunSession(
 
 }  // namespace
 
-CompletionService::CompletionService(Deps deps) : deps_(std::move(deps)) {}
-
-CompletionStream CompletionService::StartSession(GenerationInput request,
-                                                 TaskPoster poster) {
+CompletionStream Engine::Generate(GenerationInput input, TaskPoster poster) {
   EventStreamProducer<CompletionEvent> producer{poster};
-  CompletionStream stream = producer.MakeStream();
-  RunSession(deps_, std::move(request), std::move(producer), poster)
-      .start([](async_simple::Try<void>) {});
+  auto stream = producer.MakeStream();
+  RunSession(SessionResources::From(*this), std::move(input), producer,
+             std::move(poster))
+      .start([producer](async_simple::Try<void> result) mutable {
+        if (result.hasError()) {
+          FailSession(producer, SessionFailurePhase::kEngine,
+                      InternalError("generation session failed unexpectedly"));
+        }
+      });
   return stream;
 }
 
-}  // namespace inferx::server
+}  // namespace inferx

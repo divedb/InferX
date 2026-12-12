@@ -10,6 +10,7 @@ inferx_add_library(
     worker.cc
     input_batch.cc
     engine.cc
+    generation.cc
     engine_core.cc
     engine_loop.cc
     output_processor.cc
@@ -29,4 +30,5 @@ inferx_add_library(
     absl::strings
     absl::strings
     absl::synchronization
+  PRIVATE_DEPS inferx::async_simple
 )

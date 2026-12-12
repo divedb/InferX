@@ -18,12 +18,8 @@ Router BuildRoutes(const HandlerDeps& deps) {
   Router routes;
   const VocabInfo vocab = deps.engine->vocab_info();
 
-  // Inference endpoints exist only with an engine behind them;
-  // otherwise the routes are absent (404) — an honest answer for a
-  // server without that capability (decision F). The handlers are pure
-  // protocol adapters; the session logic lives in the services.
+  // Tokenizer-only deployments leave the inference routes unregistered.
   if (deps.engine->HasInference()) {
-    CompletionService completion_service{SessionResources::From(*deps.engine)};
     CompletionSettings settings{deps.served_model_name,
                                 deps.default_sampling, vocab,
                                 deps.default_completion_max_tokens};
@@ -31,12 +27,12 @@ Router BuildRoutes(const HandlerDeps& deps) {
     routes.Add(cin::http_method::POST, "/v1/chat/completions",
                /*require_auth=*/true,
                std::make_unique<ChatCompletionsHttpHandler>(
-                   *deps.state, completion_service, settings));
+                   *deps.state, *deps.engine, settings));
 
     routes.Add(cin::http_method::POST, "/v1/completions",
                /*require_auth=*/true,
                std::make_unique<TextCompletionsHttpHandler>(
-                   *deps.state, completion_service, settings));
+                   *deps.state, *deps.engine, settings));
 
     EmbeddingService embedding_service{SessionResources::From(*deps.engine)};
     routes.Add(cin::http_method::POST, "/v1/embeddings",

@@ -1,5 +1,5 @@
-#ifndef INFERX_TESTS_SERVER_FAKE_ENGINE_H_
-#define INFERX_TESTS_SERVER_FAKE_ENGINE_H_
+#ifndef INFERX_TESTS_SUPPORT_FAKE_ENGINE_H_
+#define INFERX_TESTS_SUPPORT_FAKE_ENGINE_H_
 
 #include <atomic>
 #include <utility>
@@ -8,9 +8,9 @@
 #include "inferx/engine/inference_service.h"
 #include "inferx/engine/request_stream.h"
 
-namespace inferx::server {
+namespace inferx {
 
-/// \brief Deterministic InferenceService for handler-level tests:
+/// \brief Deterministic InferenceService for session and handler tests:
 ///        Submit emits one token batch (the canned tokens) then a
 ///        kStopped terminal, synchronously — the consumer's Next() is
 ///        always ready and never suspends.
@@ -48,6 +48,6 @@ class FakeInferenceService : public InferenceService {
   std::atomic<RequestId> next_id_{1};
 };
 
-}  // namespace inferx::server
+}  // namespace inferx
 
-#endif  // INFERX_TESTS_SERVER_FAKE_ENGINE_H_
+#endif  // INFERX_TESTS_SUPPORT_FAKE_ENGINE_H_

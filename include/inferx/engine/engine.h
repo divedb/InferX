@@ -12,6 +12,7 @@
 #include "inferx/config/parallel_config.h"
 #include "inferx/config/scheduler_config.h"
 #include "inferx/engine/inference_service.h"
+#include "inferx/engine/session_types.h"
 #include "inferx/tokenizer/tokenizer_pool.h"
 
 namespace inferx {
@@ -42,6 +43,10 @@ class Engine {
   EncodeAwaitable EncodeAsync(EncodeJob job, TaskPoster poster);
   StatusOr<std::string> Decode(std::span<const TokenId> ids,
                                bool skip_special_tokens = true);
+
+  /// Start a text or chat session. Failures before submission produce a
+  /// single terminal event. Keep the poster running until the session ends.
+  [[nodiscard]] CompletionStream Generate(GenerationInput input, TaskPoster poster);
 
   void SetFailureHook(std::function<void(Status)> hook);
   /// Reject new work and let accepted encode jobs finish.

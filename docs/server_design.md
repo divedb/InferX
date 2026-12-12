@@ -4,21 +4,20 @@
 
 HTTP handlers validate OpenAI requests, acquire an admission slot and
 render the response. The handler owns the slot until it finishes consuming
-the session and writing the response. The serving core
-(`CompletionService` and `EmbeddingService`) prepares prompts, submits
-requests and processes engine events. Its coroutines keep per-request
-state such as the engine stream and token counters. `Engine` owns
-the tokenizer pool and the backend.
+the session and writing the response. Generation runs in
+`Engine::Generate`. Embedding still runs in `EmbeddingService`.
+Both coroutines keep the request stream, counters and shared resources
+alive while suspended. `Engine` owns the tokenizer pool and the backend.
 `EngineCore` executes generation through the scheduler and model runner.
 
 ```
-   HTTP handler              serving core (session coroutine)      engine
+   HTTP handler              Engine::Generate                    EngineCore
    ────────────              ────────────────────────────────      ──────
    parse JSON, build
    GenerationInput
    admit (ServerState slot)
-   stream = service->
-     StartSession(request,
+   stream = engine->
+     Generate(request,
                   poster) ──►  start session
                              tokens = co_await
                                  EncodeAsync(job, poster) ──► tokenizer
@@ -163,7 +162,7 @@ and `Decode`. The caller supplies a TaskPoster for encoding and keeps
 its event loop alive until posted continuations finish. `WaitStopped`
 joins the pool and backend workers. It cannot drive the caller's loop.
 
-During the migration, the two session services copy `SessionResources`
+The generation and embedding coroutines copy `SessionResources`
 into their coroutine frames to retain the pool and backend while suspended.
 `request_stream.h` defines `StreamEvent` and
 aliases the generic delivery machinery — `EventStream`/
@@ -270,7 +269,7 @@ for ungated tokenization requests.
 parse (400 on bad JSON)
 BuildSamplingParams(rpc, defaults, VocabInfo)   → 400
 ServerState::Guard (overload or draining)      → 503 + Retry-After
-GenerationInput → service->StartSession(request, poster)
+GenerationInput → engine->Generate(request, poster)
 stream = ... (the session coroutine does the rest; see §5.5)
 first event terminal? → RespondSessionFailure (clean HTTP status)
 kStarted? → (streaming: SSE headers + begin_chunked; meta)
@@ -320,35 +319,32 @@ constructs each handler with its narrow dependencies (routes.cc is the
 one place that knows the endpoint set) and returns the assembled
 table. The composition root never sees individual handler classes.
 
-### 5.5 Serving core: CompletionService / EmbeddingService
+### 5.5 Generation and embedding sessions
 
-`completion_service.{h,cc}` and `embedding_service.{h,cc}` are the
-framework-free serving core between the handlers and the engine —
-vLLM's output-processor layer. `StartSession(request, poster)` spawns
-one session coroutine and returns the consumer-side stream:
+`Engine::Generate` in `src/engine/generation.cc` returns a
+`CompletionStream` and starts one coroutine per request. Direct callers
+provide a `TaskPoster` that schedules continuations on their event loop.
+HTTP handlers supply the connection's poster. The public interface has
+no HTTP or coroutine library dependency.
 
-```
-co_await EncodeAsync         (failure → kEncode)
-context-length check         (failure → kContextLength)
-id = engine->AllocateId()
-engine->Submit(Request{id, std::move(tokens), std::move(params)}, poster)
-                             (failure → kEngine)
-push kStarted (request_id, created — handlers commit SSE headers)
-while (engine event = co_await RequestStream::Next())
-    terminal? → push kTerminal (reason, error, usage)
-    else      → push kTextDelta (per-batch decode today;
-                StreamDetokenizer lands here — §14)
-```
+1. Validate the input choice, sampling parameters and token ID bounds.
+   Render the chat template or encode plain text on the tokenizer pool.
+2. Check the prompt length plus output budget against the context limit.
+3. Allocate an ID from the same backend used by `EmbeddingService`.
+   Move the prompt tokens and sampling parameters into a single `Request`
+   and submit it to the backend.
+4. Connect stream cancellation to the backend stream. Resolve the decoder
+   on the caller's thread. If initialization fails, cancel the request and
+   return a single error terminal before the HTTP handler commits headers.
+5. Emit `kStarted`, then `kTextDelta` for each decoded batch. Flush any
+   remaining bytes before `kTerminal`, which carries the finish reason,
+   error and token counts.
 
-Both coroutines (session, handler) run on the caller's event loop via
-the poster — no extra threads. `CompletionEvent` /
-`EmbeddingEvent`/`SessionFailurePhase` are protocol-neutral: the
-service reports what failed and when; the handler owns the
-status-code/error-body mapping (`RespondSessionFailure`). The stream records cancellation even before an abort hook exists.
-After encoding, a cancelled session skips submission. If cancellation
-races with submission, installing the hook immediately cancels the
-returned engine stream. `completion_service_test` drives sessions over fake
-tokenizers and engines with no HTTP and no GPU.
+Cancellation during encoding skips submission. If cancellation races
+with submission, installing the abort hook cancels the returned stream.
+The handler maps error phases to HTTP responses via `RespondSessionFailure`.
+`engine_generation_test` exercises this flow without the server or a GPU.
+`embedding_service_test` checks cancellation for the embedding coroutine.
 
 ---
 
@@ -359,7 +355,7 @@ tokenizers and engines with no HTTP and no GPU.
   ─────────────────────────────────────────   ───────────   ─────────────
   1. request arrives, authed, parsed
   2. handler: validate sampling and acquire Guard
-  3. handler → service->StartSession
+  3. handler → engine->Generate
   4. session: co_await EncodeAsync ─────────► 5. render chat template,
                                                 encode, callback(result)
   6. poster.post resumes the session
@@ -500,12 +496,13 @@ include/inferx/engine/
   request_stream.h              // engine token events
   inference_service.h           // submission boundary
   engine_core.h                 // in-process engine
+src/engine/
+  generation.cc                 // Engine::Generate
 src/server/
   serve.cc                      // RunServe
   serving_types.h               // HTTP formatting results and metadata
   server_state.h / .cc          // admission and drain
   serve_app.h / .cc             // assembly and lifecycle
-  completion_service.h / .cc    // generation session
   embedding_service.h / .cc     // embedding session
   http/
     http_server.h / .cc          // pimpl frontend: transport + route
@@ -573,7 +570,7 @@ dependency-direction rules) is final.
 | `Router` | route table + handler registry (owns `unique_ptr<HttpHandler>`); per-route auth flag | handler construction arguments |
 | `XxxHttpHandler` | one endpoint: validate, admit, start session, render events and handle failed writes | session internals, engine types |
 | `ServerState` | inflight count, `BeginDrain()`, RAII `Guard` | — |
-| `CompletionService`/`EmbeddingService` | serving core: sessions (encode, submit, token pump, detokenization, usage); the output-processor layer | HTTP/protocol types |
+| `Engine::Generate` / `EmbeddingService` | encoding, submission, token delivery, detokenization and usage | HTTP/protocol types |
 | `InferenceService` | the engine's client API (`include/inferx/engine`): `Submit`/`Cancel`/id minting; stats join with the engine integration | HTTP types |
 | `EngineCore` (implements `InferenceService`) | engine thread + Scheduler/ModelRunner loop; `RequestId → RequestStream` routing; Abort forwarding; backpressure; failure hook | HTTP/protocol formatting |
 | `TokenizerPool` | unchanged (§3) | — |
@@ -637,9 +634,10 @@ struct CompletionEvent {   // kStarted | kTextDelta | kTerminal
   FinishReason reason; SessionFailurePhase failure;
   std::uint32_t prompt_tokens, completion_tokens; Status error;
 };
-// src/server/completion_service.h
-class CompletionService {
-  CompletionStream StartSession(GenerationInput, TaskPoster);
+// include/inferx/engine/engine.h
+class Engine {
+ public:
+  CompletionStream Generate(GenerationInput, TaskPoster);
 };
 // EmbeddingService: the same shape for one-shot embedding sessions.
 
@@ -682,7 +680,7 @@ ModelRunner stay oblivious to the serving stack.
 | Stage | Owner |
 |---|---|
 | Create | handler assembles `GenerationInput`/`EmbeddingInput` (protocol → domain) |
-| Session | `CompletionService::StartSession` — encode, context check, id, submit, and the token pump as one coroutine |
+| Session | `Engine::Generate` — encode, context check, id, submit, and the token pump as one coroutine |
 | Submit | `InferenceService::Submit` — engine-side admission (shutting down → `FailedPrecondition`; queue full → `ResourceExhausted`), registers the stream |
 | Execute | engine thread (Scheduler + ModelRunner); invisible to the server |
 | Cancel | handler (failed write) → session cancellation → `RequestStream::Cancel` → `CancelCommand` → `Scheduler::AbortRequests` |
