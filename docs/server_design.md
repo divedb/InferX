@@ -2,24 +2,23 @@
 
 ## 1. Architecture Overview
 
-Three layers, each with one job: the **HTTP handlers** adapt the OpenAI
-protocol; the **serving core** (`CompletionService` /
-`EmbeddingService`) runs a request's session — admission, prompt
-preparation, engine submission, and the token→text pump; the **engine**
-(`InferenceService`/`EngineCore`) executes generation. **The session is
-a serving-core coroutine**: per-request state (the admission slot, the
-engine stream, token counters) lives in its frame, which suspends at
-each async boundary and resumes on the caller's event loop. The handler
-coroutine only parses, starts a session, and renders events.
+HTTP handlers validate OpenAI requests, acquire an admission slot and
+render the response. The handler owns the slot until it finishes consuming
+the session and writing the response. The serving core
+(`CompletionService` and `EmbeddingService`) prepares prompts, submits
+requests and processes engine events. Its coroutines keep per-request
+state such as the engine stream and token counters. The engine
+(`InferenceService` and `EngineCore`) executes generation.
 
 ```
    HTTP handler              serving core (session coroutine)      engine
    ────────────              ────────────────────────────────      ──────
    parse JSON, build
    CompletionRequest
+   admit (ServerState slot)
    stream = service->
      StartSession(request,
-                  poster) ──►  admit (ServerState slot)
+                  poster) ──►  start session
                              tokens = co_await
                                  EncodeAsync(job, poster) ──► tokenizer
                                  ◄── poster.post(resume)      pool workers
@@ -38,8 +37,8 @@ coroutine only parses, starts a session, and renders events.
 
 **Core principles**
 
-- Handlers are protocol adapters: OpenAI JSON ↔ protocol-neutral
-  events. Sessions (admission, encoding, submission, the token pump)
+- Handlers own HTTP admission and translate between OpenAI JSON and
+  protocol-neutral events. Sessions (encoding, submission, the token pump)
   are serving-core coroutines; the engine sees only token IDs.
 - Async boundaries are `co_await` on small awaiters (`EncodeAwaitable`,
   `EventStream::Next`) that resume the caller on its own event loop via
@@ -255,13 +254,15 @@ server.Shutdown();  // external drain trigger
 
 One `HttpHandler` subclass per endpoint over the base interface
 (`http_handler.h`); the Router owns the instances and routes.cc
-registers them (§5.4). The completion handlers are **pure protocol
-adapters** over the serving core (§5.5): parse the RPC, assemble the
-domain request, start a session, render events.
+registers them (§5.4). Completion and embedding handlers acquire a
+`ServerState::Guard` after protocol validation and before starting the
+session. A single lock orders admission against `BeginDrain()`, including
+for ungated tokenization requests.
 
 ```
 parse (400 on bad JSON)
 BuildSamplingParams(rpc, defaults, VocabInfo)   → 400
+ServerState::Guard (overload or draining)      → 503 + Retry-After
 CompletionRequest → service->StartSession(request, poster)
 stream = ... (the session coroutine does the rest; see §5.5)
 first event terminal? → RespondSessionFailure (clean HTTP status)
@@ -320,8 +321,6 @@ vLLM's output-processor layer. `StartSession(request, poster)` spawns
 one session coroutine and returns the consumer-side stream:
 
 ```
-admit (ServerState::Guard — the slot lives in this frame for the
-       whole generation; rejection → first event kAdmission)
 co_await EncodeAsync         (failure → kEncode)
 context-length check         (failure → kContextLength)
 id = engine->AllocateId(); Submit(GenerateRequest)
@@ -351,8 +350,8 @@ tokenizers and engines with no HTTP and no GPU.
   IO thread (session + handler coroutines)   Pool worker    Engine thread
   ─────────────────────────────────────────   ───────────   ─────────────
   1. request arrives, authed, parsed
-  2. handler → service->StartSession
-  3. session: admit (slot in frame)
+  2. handler: validate sampling and acquire Guard
+  3. handler → service->StartSession
   4. session: co_await EncodeAsync ─────────► 5. render chat template,
                                                 encode, callback(result)
   6. poster.post resumes the session
@@ -364,12 +363,11 @@ tokenizers and engines with no HTTP and no GPU.
 11. session: push kTextDelta (detokenized)
      handler: write_chunked (SSE frame); dead conn → session cancel
 12. session: push kTerminal (usage) → handler: finish frames
-     ([DONE], end_chunked); the session frame unwinds and the
-     admission slot releases
+     ([DONE], end_chunked), then the handler releases its slot
 ```
 
 A failed streaming write cancels the session and stops further writes.
-The session keeps its admission slot until it receives the engine terminal.
+The handler keeps its admission slot and drains the stream through the terminal.
 Detecting disconnects before the first write and enforcing per-request
 timeouts and the drain deadline remain pending (§14).
 
@@ -561,9 +559,9 @@ dependency-direction rules) is final.
 | `ServeApp` | component creation (StatusOr factories), wiring, engine-failure → frontend-drain hook, reverse-order teardown | endpoint logic |
 | `HttpServer` | transport: listen, IO threads, limits, keepalive, signals, `Run`/`Shutdown`, route registration, drain orchestration via `ServerState` | route content, business logic |
 | `Router` | route table + handler registry (owns `unique_ptr<HttpHandler>`); per-route auth flag | handler construction arguments |
-| `XxxHttpHandler` | one endpoint: protocol adapter (parse, start session, render events); SSE write-back | sessions, admission, engine types |
-| `ServerState` | inflight count, drain phase, `Admit()`/`BeginDrain()`, RAII `Guard` | — |
-| `CompletionService`/`EmbeddingService` | serving core: sessions (admission, encode, submit, token pump, detokenization, usage); the output-processor layer | HTTP/protocol types |
+| `XxxHttpHandler` | one endpoint: validate, admit, start session, render events and handle failed writes | session internals, engine types |
+| `ServerState` | inflight count, `BeginDrain()`, RAII `Guard` | — |
+| `CompletionService`/`EmbeddingService` | serving core: sessions (encode, submit, token pump, detokenization, usage); the output-processor layer | HTTP/protocol types |
 | `InferenceService` | the engine's client API (`include/inferx/engine`): `Submit`/`Cancel`/id minting; stats join with the engine integration | HTTP types |
 | `EngineCore` (implements `InferenceService`) | engine thread + Scheduler/ModelRunner loop; `RequestId → RequestStream` routing; Abort forwarding; backpressure; failure hook | HTTP/protocol formatting |
 | `TokenizerPool` | unchanged (§3) | — |
@@ -576,7 +574,6 @@ dependency-direction rules) is final.
 class ServerState {
  public:
   explicit ServerState(std::size_t max_inflight_requests);
-  bool Admit();                       // drain-aware slot acquisition
   void BeginDrain();                  // kRunning → kDraining
   bool draining() const;
   std::size_t inflight() const;
@@ -679,7 +676,7 @@ ModelRunner stay oblivious to the serving stack.
 | Stage | Owner |
 |---|---|
 | Create | handler assembles `CompletionRequest`/`EmbeddingRequest` (protocol → domain) |
-| Session | `CompletionService::StartSession` — admission, encode, context check, id, submit, and the token pump as one coroutine |
+| Session | `CompletionService::StartSession` — encode, context check, id, submit, and the token pump as one coroutine |
 | Submit | `InferenceService::Submit` — engine-side admission (shutting down → `FailedPrecondition`; queue full → `ResourceExhausted`), registers the stream |
 | Execute | engine thread (Scheduler + ModelRunner); invisible to the server |
 | Cancel | handler (failed write) → session cancellation → `RequestStream::Cancel` → `CancelCommand` → `Scheduler::AbortRequests` |

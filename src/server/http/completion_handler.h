@@ -15,6 +15,7 @@
 #include "respond.h"
 #include "task_poster.h"
 #include "server/completion_service.h"
+#include "server/server_state.h"
 #include "server/serving_types.h"
 
 namespace inferx::server::http {
@@ -90,21 +91,23 @@ StatusOr<Rpc> ParseRpc(std::string_view body) {
 // The endpoint handlers.
 
 /// \brief /v1/chat/completions and /v1/completions, one class template:
-///        a pure protocol adapter over CompletionService — parse the
-///        RPC, start the session, render events as SSE frames or a
-///        buffered JSON response. The session coroutine (admission,
-///        encode, submit, token pump) lives in the service.
+///        an HTTP adapter over CompletionService — validate the
+///        RPC, admit the session, render events as SSE frames or a
+///        buffered JSON response. The service handles encoding,
+///        submission and token delivery.
 template <typename Rpc>
 class CompletionHttpHandler : public HttpHandler {
  public:
-  CompletionHttpHandler(CompletionService service, CompletionSettings settings)
-      : service_(std::move(service)), settings_(std::move(settings)) {}
+  CompletionHttpHandler(ServerState& state, CompletionService service,
+                        CompletionSettings settings)
+      : state_(state), service_(std::move(service)), settings_(std::move(settings)) {}
 
   async_simple::coro::Lazy<void> Handle(
       coro_http_request& request,
       coro_http_response& response) override;
 
  private:
+  ServerState& state_;
   CompletionService service_;
   CompletionSettings settings_;
 };
@@ -139,7 +142,13 @@ async_simple::coro::Lazy<void> CompletionHttpHandler<Rpc>::Handle(
     co_return;
   }
 
-  // 3. Protocol → domain request; the session is the service's to run.
+  // 3. Validate before admission so a malformed request always gets 400.
+  ServerState::Guard guard(state_, /*gated=*/true);
+  if (!guard.admitted()) {
+    SetOverloaded(response);
+    co_return;
+  }
+
   CompletionRequest completion;
   if constexpr (kIsChat) {
     completion.messages_json = std::move(rpc->messages_json);
@@ -164,6 +173,9 @@ async_simple::coro::Lazy<void> CompletionHttpHandler<Rpc>::Handle(
   bool dead = false;               // Streaming write failure.
 
   while (auto event = co_await stream.Next()) {
+    // A failed write must not release the slot while the session still
+    // needs the IO loop. Consume through the terminal without more writes.
+    if (dead) continue;
     switch (event->kind) {
       case CompletionEvent::Kind::kStarted: {
         meta = RequestMeta{
@@ -185,7 +197,8 @@ async_simple::coro::Lazy<void> CompletionHttpHandler<Rpc>::Handle(
           response.add_header("X-Accel-Buffering", "no");
           headers_committed = co_await conn->begin_chunked();
           if (!headers_committed) {
-            co_return;  // Dead connection; the stream dtor cancels.
+            stream.Cancel();
+            dead = true;
           }
         }
         break;
@@ -224,8 +237,8 @@ async_simple::coro::Lazy<void> CompletionHttpHandler<Rpc>::Handle(
         terminal = std::move(*event);
         break;
     }
-    if (dead) break;
   }
+  if (dead) co_return;
 
   // 5. Respond.
   if (rpc->stream) {
@@ -235,7 +248,6 @@ async_simple::coro::Lazy<void> CompletionHttpHandler<Rpc>::Handle(
       RespondSessionFailure(response, terminal.failure, terminal.error);
       co_return;
     }
-    if (dead) co_return;  // The write failure already ended this stream.
     if (terminal.failure != SessionFailurePhase::kNone) {
       co_await request.get_conn()->write_chunked(
           SseFrame(openai::ErrorBody(terminal.error.message(),

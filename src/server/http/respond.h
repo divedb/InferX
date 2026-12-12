@@ -38,7 +38,7 @@ cinatra::status_type HttpCodeFor(const Status& status);
 cinatra::status_type EncodeErrorStatus(const Status& status);
 
 /// \brief Session failure → clean HTTP response (docs/server_design.md
-///        error table): admission → 503 + Retry-After; encode →
+///        error table): encode →
 ///        queue-full 503 / else 400; context length → 400; engine →
 ///        mapped status. Used when the failure surfaces before
 ///        streaming headers commit.

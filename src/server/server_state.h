@@ -1,8 +1,8 @@
 #ifndef INFERX_SERVER_SERVER_STATE_H_
 #define INFERX_SERVER_SERVER_STATE_H_
 
-#include <atomic>
 #include <cstddef>
+#include <mutex>
 
 namespace inferx::server {
 
@@ -23,10 +23,6 @@ class ServerState {
   ServerState(const ServerState&) = delete;
   ServerState& operator=(const ServerState&) = delete;
 
-  /// \brief Drain-aware admission for gated requests: fails while
-  ///        draining, otherwise claims one slot against the cap.
-  bool Admit();
-
   /// \brief Transitions to draining (one-way for the lifetime of the
   ///        server): new requests are rejected, in-flight coroutines
   ///        keep running to completion.
@@ -39,7 +35,7 @@ class ServerState {
 
   /// \brief RAII slot holder. Gated guards enforce the admission cap
   ///        (inference endpoints); ungated guards only track the
-  ///        request for draining (tokenize/detokenize-style work).
+  ///        request for draining. Both reject work after BeginDrain().
   class Guard {
    public:
     /// \param state Shared serving state.
@@ -62,8 +58,11 @@ class ServerState {
 
  private:
   const std::size_t max_inflight_requests_;
-  std::atomic<std::size_t> inflight_{0};
-  std::atomic<bool> draining_{false};
+  // Admission and BeginDrain must be ordered: shutdown may stop the IO
+  // loop as soon as it observes zero in-flight requests after BeginDrain.
+  mutable std::mutex mu_;
+  std::size_t inflight_ = 0;
+  bool draining_ = false;
 };
 
 }  // namespace inferx::server

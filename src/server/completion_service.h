@@ -12,7 +12,6 @@
 #include "inferx/core/task_poster.h"
 #include "inferx/engine/inference_service.h"
 #include "inferx/sampling/sampling_params.h"
-#include "server/server_state.h"
 #include "server/serving_types.h"
 #include "server/tokenizer_pool.h"
 
@@ -63,21 +62,13 @@ struct CompletionEvent {
 
 using CompletionStream = EventStream<CompletionEvent>;
 
-/// \brief The serving core for completions: admission, prompt
+/// \brief The serving core for completions: prompt
 ///        preparation, engine submission, and the token→text pump
 ///        (docs/server_design.md §5.5). Framework-free — the session
 ///        coroutine runs on the caller's event loop (the TaskPoster).
-///
-/// The session coroutine IS the request's session: the admission slot
-/// (ServerState::Guard) lives in its frame for the whole generation.
-/// Incremental detokenization (StreamDetokenizer) and stop-string
-/// checking land here when implemented — this is the output-processor
-/// layer vLLM puts in its engine.
 class CompletionService {
  public:
   struct Deps {
-    /// Admission + drain coordination (must be non-null).
-    ServerState* state = nullptr;
     /// Prompt encode + per-thread decode (must be non-null).
     TokenizerPool* tokenizers = nullptr;
     /// Inference service (non-null — routes register only then).
@@ -93,7 +84,7 @@ class CompletionService {
 
   /// \brief Starts one generation session.
   ///
-  /// Spawns the session coroutine: admission → encode → context-length
+  /// Spawns the session coroutine: encode → context-length
   /// check → id minting → engine submit → the token→text pump.
   /// Failures from any prologue stage arrive as the stream's first
   /// (terminal) event so the handler can still answer with a clean

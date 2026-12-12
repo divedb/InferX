@@ -16,7 +16,6 @@
 #include "inferx/engine/engine_core.h"
 #include "server/completion_service.h"
 #include "server/embedding_service.h"
-#include "server/server_state.h"
 #include "server/serving_types.h"
 #include "server/tokenizer_pool.h"
 
@@ -167,11 +166,9 @@ TEST(CompletionServiceTest, CancellationBeforeEncodeResumesSkipsSubmission) {
   auto pool = FakePool();
   ASSERT_NE(pool, nullptr);
   PausedEngine engine;
-  ServerState state{1};
-  CompletionService service{{&state, pool.get(), &engine, pool->vocab_info()}};
+  CompletionService service{{pool.get(), &engine, pool->vocab_info()}};
   auto stream = service.StartSession(PlainPrompt("ab"), poster.poster());
   ASSERT_TRUE(poster.WaitForPost());
-  EXPECT_EQ(state.inflight(), 1u);
   stream.Cancel();
   poster.Drain();
 
@@ -182,7 +179,6 @@ TEST(CompletionServiceTest, CancellationBeforeEncodeResumesSkipsSubmission) {
   EXPECT_EQ(terminal->kind, CompletionEvent::Kind::kTerminal);
   EXPECT_EQ(terminal->reason, FinishReason::kAborted);
   EXPECT_TRUE(stream.finished());
-  EXPECT_EQ(state.inflight(), 0u);
 }
 
 TEST(CompletionServiceTest, CancellationDuringSubmitOrAfterFirstBatch) {
@@ -192,8 +188,7 @@ TEST(CompletionServiceTest, CancellationDuringSubmitOrAfterFirstBatch) {
     auto pool = FakePool();
     ASSERT_NE(pool, nullptr);
     PausedEngine engine;
-    ServerState state{1};
-    CompletionService service{{&state, pool.get(), &engine, pool->vocab_info()}};
+    CompletionService service{{pool.get(), &engine, pool->vocab_info()}};
     auto stream = service.StartSession(PlainPrompt("ab"), poster.poster());
     if (during_submit) engine.on_submit = [&] { stream.Cancel(); };
     ASSERT_TRUE(poster.WaitForPost());
@@ -220,7 +215,6 @@ TEST(CompletionServiceTest, CancellationDuringSubmitOrAfterFirstBatch) {
       stream.Cancel();
     }
     EXPECT_TRUE(engine.cancelled->load());
-    EXPECT_EQ(state.inflight(), 1u);
     EXPECT_FALSE(stream.Next().await_ready());
 
     StreamEvent aborted;
@@ -236,7 +230,6 @@ TEST(CompletionServiceTest, CancellationDuringSubmitOrAfterFirstBatch) {
     EXPECT_EQ(terminal->reason, FinishReason::kAborted);
     EXPECT_EQ(terminal->completion_tokens, during_submit ? 0u : 2u);
     EXPECT_TRUE(stream.finished());
-    EXPECT_EQ(state.inflight(), 0u);
   }
 }
 
@@ -247,8 +240,7 @@ TEST(EmbeddingServiceTest, CancelBeforeAndDuringSubmission) {
     auto pool = FakePool();
     ASSERT_NE(pool, nullptr);
     PausedEngine engine;
-    ServerState state{1};
-    EmbeddingService service{{&state, pool.get(), &engine}};
+    EmbeddingService service{{pool.get(), &engine}};
     auto stream = service.StartSession(EmbeddingRequest{"ab"}, poster.poster());
     ASSERT_TRUE(poster.WaitForPost());
     if (early) {
@@ -271,7 +263,6 @@ TEST(EmbeddingServiceTest, CancelBeforeAndDuringSubmission) {
     ASSERT_TRUE(terminal);
     EXPECT_EQ(terminal->error.code(), absl::StatusCode::kCancelled);
     EXPECT_TRUE(stream.finished());
-    EXPECT_EQ(state.inflight(), 0u);
   }
 }
 
@@ -279,9 +270,7 @@ TEST(CompletionServiceTest, HappyPathDeliversStartedDeltaTerminal) {
   auto pool = FakePool();
   ASSERT_NE(pool, nullptr);
   FakeInferenceService engine{{97, 98}};  // "ab" through FakeTokenizer.
-  ServerState state{1000};
-  CompletionService service{
-      {&state, pool.get(), &engine, pool->vocab_info()}};
+  CompletionService service{{pool.get(), &engine, pool->vocab_info()}};
   ManualPoster poster;
 
   SessionOutcome outcome = RunSession(service, PlainPrompt("ab"), &poster);
@@ -299,32 +288,26 @@ TEST(CompletionServiceTest, HappyPathDeliversStartedDeltaTerminal) {
   EXPECT_EQ(outcome.terminal.completion_tokens, 2u);
 }
 
-TEST(CompletionServiceTest, AdmissionFailureIsTheFirstEvent) {
-  auto pool = FakePool();
+TEST(CompletionServiceTest, FullEncodeQueueFailsBeforeSubmission) {
+  auto pool = FakePool(/*queue_limit=*/0);
   ASSERT_NE(pool, nullptr);
-  FakeInferenceService engine{{97, 98}};
-  ServerState state{0};  // No capacity.
-  CompletionService service{
-      {&state, pool.get(), &engine, pool->vocab_info()}};
+  PausedEngine engine;
+  CompletionService service{{pool.get(), &engine, pool->vocab_info()}};
   ManualPoster poster;
 
-  SessionOutcome outcome = RunSession(service, PlainPrompt("ab"), &poster);
-
+  auto outcome = RunSession(service, PlainPrompt("ab"), &poster);
   EXPECT_FALSE(outcome.got_started);
-  EXPECT_TRUE(outcome.text.empty());
+  EXPECT_EQ(engine.submitted, 0u);
   ASSERT_TRUE(outcome.saw_terminal);
-  EXPECT_EQ(outcome.terminal.failure, SessionFailurePhase::kAdmission);
-  EXPECT_EQ(outcome.terminal.error.code(),
-            absl::StatusCode::kResourceExhausted);
+  EXPECT_EQ(outcome.terminal.failure, SessionFailurePhase::kEncode);
+  EXPECT_EQ(outcome.terminal.error.code(), absl::StatusCode::kResourceExhausted);
 }
 
 TEST(CompletionServiceTest, EngineFailureSurfacesAsTerminal) {
   auto pool = FakePool();
   ASSERT_NE(pool, nullptr);
   auto engine = EngineCore::CreateForTest();  // Fails every submission.
-  ServerState state{1000};
-  CompletionService service{
-      {&state, pool.get(), engine.get(), pool->vocab_info()}};
+  CompletionService service{{pool.get(), engine.get(), pool->vocab_info()}};
   ManualPoster poster;
 
   SessionOutcome outcome = RunSession(service, PlainPrompt("ab"), &poster);
@@ -342,11 +325,10 @@ TEST(CompletionServiceTest, ContextLengthExceededSurfacesAsTerminal) {
   auto pool = FakePool();
   ASSERT_NE(pool, nullptr);
   FakeInferenceService engine{{97, 98}};
-  ServerState state{1000};
   // FakeTokenizer reports model_max_len 8192; ask for more.
   VocabInfo vocab = pool->vocab_info();
   vocab.model_max_len = 4;
-  CompletionService service{{&state, pool.get(), &engine, vocab}};
+  CompletionService service{{pool.get(), &engine, vocab}};
   ManualPoster poster;
 
   CompletionRequest request = PlainPrompt("ab");

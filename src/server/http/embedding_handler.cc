@@ -13,9 +13,11 @@ namespace inferx::server::http {
 
 namespace cin = ::cinatra;
 
-EmbeddingHttpHandler::EmbeddingHttpHandler(EmbeddingService service,
+EmbeddingHttpHandler::EmbeddingHttpHandler(ServerState& state,
+                                           EmbeddingService service,
                                            std::string served_model_name)
-    : service_(std::move(service)),
+    : state_(state),
+      service_(std::move(service)),
       served_model_name_(std::move(served_model_name)) {}
 
 async_simple::coro::Lazy<void> EmbeddingHttpHandler::Handle(
@@ -23,6 +25,12 @@ async_simple::coro::Lazy<void> EmbeddingHttpHandler::Handle(
   auto rpc = openai::ParseEmbeddingRequest(request.get_body());
   if (!rpc.ok()) {
     SetError(response, cin::status_type::bad_request, rpc.status());
+    co_return;
+  }
+
+  ServerState::Guard guard(state_, /*gated=*/true);
+  if (!guard.admitted()) {
+    SetOverloaded(response);
     co_return;
   }
 

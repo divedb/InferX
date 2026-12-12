@@ -59,7 +59,6 @@ struct EmbeddingResult {
 ///        status codes and error bodies.
 enum class SessionFailurePhase : std::uint8_t {
   kNone = 0,        ///< Success (no failure).
-  kAdmission,       ///< Rejected at admission (overloaded/draining).
   kEncode,          ///< Prompt preparation failed (queue full, etc.).
   kContextLength,   ///< Prompt + max_tokens exceeds the model context.
   kEngine,          ///< Submit refused or the engine failed the request.

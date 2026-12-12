@@ -26,12 +26,11 @@ async_simple::coro::Lazy<void> TokenizeHttpHandler::Handle(
     SetError(response, cin::status_type::bad_request, rpc.status());
     co_return;
   }
-  if (state_->draining()) {
+  ServerState::Guard guard(*state_, /*gated=*/false);
+  if (!guard.admitted()) {
     SetOverloaded(response);
     co_return;
   }
-
-  ServerState::Guard guard(*state_, /*gated=*/false);
 
   EncodeJob job;
   job.text = std::move(rpc->text);

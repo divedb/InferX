@@ -19,21 +19,10 @@ void FailSession(EventStreamProducer<EmbeddingEvent>& producer,
   producer.Push(std::move(event));
 }
 
-/// \brief One embedding session: admission → encode → submit →
-///        terminal. The frame IS the session (the admission slot lives
-///        here for the whole request).
 async_simple::coro::Lazy<void> RunSession(
     EmbeddingService::Deps deps, EmbeddingRequest request,
     EventStreamProducer<EmbeddingEvent> producer, TaskPoster poster) {
-  // 1. Admit.
-  ServerState::Guard guard(*deps.state, /*gated=*/true);
-  if (!guard.admitted()) {
-    FailSession(producer, SessionFailurePhase::kAdmission,
-                ResourceExhaustedError("server overloaded"));
-    co_return;
-  }
-
-  // 2. Encode.
+  // 1. Encode.
   EncodeJob job;
   job.text = std::move(request.prompt);
   auto prompt_tokens = co_await deps.tokenizers->EncodeAsync(std::move(job),
@@ -49,7 +38,7 @@ async_simple::coro::Lazy<void> RunSession(
     co_return;
   }
 
-  // 3. Submit. Embedding inference (a prompt-only forward that fills
+  // 2. Submit. Embedding inference (a prompt-only forward that fills
   //    the terminal's embedding vector) is not implemented in the
   //    engine yet: bound the wasted generation to one token and fail
   //    the session honestly at the terminal below.
@@ -70,7 +59,7 @@ async_simple::coro::Lazy<void> RunSession(
   // Also forwards cancellation that raced with Submit.
   producer.SetAbortHook([engine] { engine->Cancel(); });
 
-  // 4. Consume to the terminal: one event carries the vector.
+  // 3. Consume to the terminal: one event carries the vector.
   EmbeddingEvent event;
   event.request_id = id;
   event.created = created;

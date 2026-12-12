@@ -25,7 +25,7 @@ Router BuildRoutes(const HandlerDeps& deps) {
   // protocol adapters; the session logic lives in the services.
   if (deps.engine != nullptr) {
     CompletionService completion_service{CompletionService::Deps{
-        deps.state, deps.tokenizers, deps.engine, vocab}};
+        deps.tokenizers, deps.engine, vocab}};
     CompletionSettings settings{deps.served_model_name,
                                 deps.default_sampling, vocab,
                                 deps.default_completion_max_tokens};
@@ -33,19 +33,19 @@ Router BuildRoutes(const HandlerDeps& deps) {
     routes.Add(cin::http_method::POST, "/v1/chat/completions",
                /*require_auth=*/true,
                std::make_unique<ChatCompletionsHttpHandler>(
-                   completion_service, settings));
+                   *deps.state, completion_service, settings));
 
     routes.Add(cin::http_method::POST, "/v1/completions",
                /*require_auth=*/true,
                std::make_unique<TextCompletionsHttpHandler>(
-                   completion_service, settings));
+                   *deps.state, completion_service, settings));
 
     EmbeddingService embedding_service{EmbeddingService::Deps{
-        deps.state, deps.tokenizers, deps.engine}};
+        deps.tokenizers, deps.engine}};
     routes.Add(cin::http_method::POST, "/v1/embeddings",
                /*require_auth=*/true,
                std::make_unique<EmbeddingHttpHandler>(
-                   embedding_service, deps.served_model_name));
+                   *deps.state, embedding_service, deps.served_model_name));
   }
 
   // ---- POST /v1/... --------------------------------------------------

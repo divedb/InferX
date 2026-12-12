@@ -21,11 +21,11 @@ sequenceDiagram
     Note over H: coro_http 前端, IO线程上跑协程
     H->>H: ParseRpc → 400 on bad JSON
     H->>H: BuildSamplingParams → 400 on invalid
-    H->>S: StartSession(CompletionRequest, poster)
-    S->>S: ServerState::Guard 准入<br/>(max_inflight / draining)
-    alt 准入失败
-        S-->>H: kTerminal(kAdmission) → 503
+    H->>H: ServerState::Guard 准入<br/>(max_inflight / draining)
+    break 准入失败
+        H-->>C: 503 + Retry-After
     end
+    H->>S: StartSession(CompletionRequest, poster)
     S->>T: co_await EncodeAsync<br/>(chat模板渲染 或 裸prompt)
     T-->>S: prompt_tokens
     break 消费者已取消
@@ -60,7 +60,7 @@ sequenceDiagram
     else 非流式
         H-->>C: 200 JSON (text/finish_reason/usage)
     end
-    Note over S: 协程帧回收 → Guard 析构释放准入槽
+    Note over H: HTTP handler 返回 → Guard 析构释放准入槽
 ```
 
 ## 2. 引擎线程单步（EngineLoop::StepOnce）
@@ -126,7 +126,7 @@ drain hook 在消费者线程触发，所以 resume 必须走命令队列回到�
 | 路径 | 触发 | 表现 |
 |---|---|---|
 | 解析/参数失败 | ParseRpc / BuildSamplingParams | 直接 400，不进 session |
-| 准入失败 | Guard 未获槽位（过载或 draining） | kTerminal(kAdmission) → 503 |
+| 准入失败 | Guard 未获槽位（过载或 draining） | HTTP handler 直接返回 503 + Retry-After，不创建会话 |
 | 编码失败 | TokenizerPool 队列满 / 模板错 | kTerminal(kEncode) → 500 |
 | 上下文超长 | prompt+max_tokens > model_max_len | kTerminal(kContextLength) → 400 |
 | 提交失败 | 命令队列满 / 引擎停机 | kTerminal(kEngine) → 503 |
@@ -138,6 +138,8 @@ drain hook 在消费者线程触发，所以 resume 必须走命令队列回到�
 提交期间收到的取消由随后安装的回调立即转发。引擎流只在入队成功后交给调用方，
 取消和背压恢复回调均通过弱引用访问命令队列。取消时若已排入终态，保留原终态。
 HTTP 层通过流式写失败检测断连，编码期间的主动取消需要调用方取消或释放流。
+响应头或增量写入失败时，handler 取消会话并停止写入，继续读取到流结束才释放 Guard。
+分词请求也由 Guard 跟踪，排空期间拒绝新请求，正常运行时不检查推理并发上限。
 
 ## 5. Request 状态（调度器视角）
 
@@ -149,7 +151,7 @@ stateDiagram-v2
     paused --> running : ResumeCommand (drain < cap/2)
     running --> waiting : 被抢占 (KV不足, 最新者优先让位)
     running --> finished : eos / max_tokens / abort / error
-    finished --> [*] : PopFinished → terminal event → Guard释放
+    finished --> [*] : PopFinished → terminal event
 ```
 
 `paused` 的设计要点：yield 而非 preempt——保留 KV 页与已算进度，

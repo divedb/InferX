@@ -52,9 +52,6 @@ cinatra::status_type EncodeErrorStatus(const Status& status) {
 void RespondSessionFailure(coro_http_response& response,
                            SessionFailurePhase failure, const Status& error) {
   switch (failure) {
-    case SessionFailurePhase::kAdmission:
-      SetOverloaded(response);
-      return;
     case SessionFailurePhase::kEncode:
       SetError(response, EncodeErrorStatus(error), error);
       return;

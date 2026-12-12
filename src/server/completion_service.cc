@@ -22,22 +22,10 @@ void FailSession(EventStreamProducer<CompletionEvent>& producer,
   producer.Push(std::move(event));
 }
 
-/// \brief One generation session: admission → encode → context check →
-///        submit → token pump. This coroutine's frame IS the session —
-///        the admission slot (Guard) lives here for the whole
-///        generation and releases when the frame unwinds.
 async_simple::coro::Lazy<void> RunSession(
     CompletionService::Deps deps, CompletionRequest request,
     EventStreamProducer<CompletionEvent> producer, TaskPoster poster) {
-  // 1. Admit (drain-aware slot, held for the whole session).
-  ServerState::Guard guard(*deps.state, /*gated=*/true);
-  if (!guard.admitted()) {
-    FailSession(producer, SessionFailurePhase::kAdmission,
-                ResourceExhaustedError("server overloaded"));
-    co_return;
-  }
-
-  // 2. Encode: chat renders the template (no special tokens), plain
+  // 1. Encode: chat renders the template (no special tokens), plain
   //    prompts add them. Suspends until a pool worker finishes.
   EncodeJob job;
   if (!request.messages_json.empty()) {
@@ -61,7 +49,7 @@ async_simple::coro::Lazy<void> RunSession(
     co_return;
   }
 
-  // 3. Context-length check.
+  // 2. Context-length check.
   if (deps.vocab.model_max_len > 0) {
     const std::int64_t needed =
         static_cast<std::int64_t>(prompt_tokens->size()) +
@@ -78,7 +66,7 @@ async_simple::coro::Lazy<void> RunSession(
     }
   }
 
-  // 4. Submit to the engine.
+  // 3. Submit to the engine.
   const RequestId id = deps.engine->AllocateId();
   const std::int64_t created = NowUnixSeconds();
   auto submitted = deps.engine->Submit(
@@ -96,14 +84,14 @@ async_simple::coro::Lazy<void> RunSession(
   // Also forwards cancellation that raced with Submit.
   producer.SetAbortHook([engine] { engine->Cancel(); });
 
-  // 5. Started: the handler may commit streaming headers now.
+  // 4. Started: the handler may commit streaming headers now.
   CompletionEvent started;
   started.kind = CompletionEvent::Kind::kStarted;
   started.request_id = id;
   started.created = created;
   producer.Push(std::move(started));
 
-  // 6. Pump: token batches → incrementally detokenized deltas; terminal
+  // 5. Pump: token batches → incrementally detokenized deltas; terminal
   //    → usage. The session's StreamDetokenizer lives in this frame and
   //    holds split UTF-8 tails across batches (docs/design_review.md
   //    §5.6).
@@ -150,7 +138,6 @@ async_simple::coro::Lazy<void> RunSession(
     delta.text_delta = detok ? detok->Feed(engine_event->tokens) : "";
     producer.Push(std::move(delta));
   }
-  // The admission slot releases when this frame unwinds.
 }
 
 }  // namespace

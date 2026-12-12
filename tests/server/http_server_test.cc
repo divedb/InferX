@@ -1,12 +1,14 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <future>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
 
+#include "asio.hpp"
 #include "json/json.h"
 
 #include "fake_engine.h"
@@ -38,6 +40,7 @@ struct HttpResult {
   std::error_code net_err;
   int status = 0;
   std::string body;
+  std::string retry_after{};
 };
 
 Json::Value ParseJson(const std::string& body) {
@@ -60,14 +63,18 @@ ServerConfig TestConfig(std::uint16_t port) {
 
 class HttpServerTest : public ::testing::Test {
  protected:
+  virtual std::unique_ptr<FakeInferenceService> MakeEngine() {
+    return std::make_unique<FakeInferenceService>(std::vector<TokenId>{97, 98});
+  }
+
+  virtual std::size_t QueueLimit() const { return 8; }
+
   void SetUp() override {
     auto pool = TokenizerPool::CreateForTest(
-        {std::make_shared<FakeTokenizer>()}, /*queue_limit=*/8);
+        {std::make_shared<FakeTokenizer>()}, QueueLimit());
     ASSERT_TRUE(pool.ok()) << pool.status();
     pool_ = std::move(*pool);
-    // The fake engine emits ids 97/98 ("ab" through FakeTokenizer).
-    engine_ = std::make_unique<FakeInferenceService>(
-        std::vector<TokenId>{97, 98});
+    engine_ = MakeEngine();
     ServerConfig config = TestConfig(kPort);
     state_ = std::make_unique<ServerState>(config.max_inflight_requests);
     http::HandlerDeps deps;
@@ -115,8 +122,11 @@ class HttpServerTest : public ::testing::Test {
                                   std::to_string(static_cast<int>(kPort)) +
                                   path,
                               body, coro_http::req_content_type::json);
-    return HttpResult{result.net_err, result.status,
-                      std::string(result.resp_body)};
+    HttpResult copy{result.net_err, result.status, std::string(result.resp_body)};
+    for (const auto& header : result.resp_headers) {
+      if (header.name == "Retry-After") copy.retry_after = header.value;
+    }
+    return copy;
   }
 
   /// Base-URL variants for servers other than the fixture's.
@@ -304,9 +314,138 @@ TEST_F(HttpServerTest, InvalidSamplingAndOverloadFailBeforeSse) {
     const auto busy = Post("/v1/completions", R"({"prompt":"ab","stream":true})");
     ASSERT_EQ(busy.status, 503) << busy.body;
     EXPECT_EQ(ParseJson(busy.body)["error"]["type"], "server_error");
+    EXPECT_EQ(busy.retry_after, "1");
     EXPECT_EQ(state_->inflight(), 1u);
   }
   EXPECT_EQ(Post("/v1/completions", R"({"prompt":"ab"})").status, 200);
+}
+
+TEST_F(HttpServerTest, DrainRejectsNewSessionsAndTokenizeAfterValidation) {
+  state_->BeginDrain();
+  EXPECT_EQ(Get("/health").status, 503);
+  EXPECT_EQ(Post("/v1/embeddings", "{}").status, 400);
+  EXPECT_EQ(Post("/v1/embeddings", R"({"input":"ab"})").status, 503);
+  EXPECT_EQ(Post("/v1/chat/completions",
+                 R"({"messages":[{"role":"user","content":"hi"}]})").status,
+            503);
+  EXPECT_EQ(Post("/v1/completions", R"({"prompt":"ab"})").status, 503);
+  EXPECT_EQ(Post("/v1/tokenize", R"({"text":"ab"})").status, 503);
+  EXPECT_EQ(state_->inflight(), 0u);
+}
+
+class FullEncodeQueueTest : public HttpServerTest {
+  std::size_t QueueLimit() const override { return 0; }
+};
+
+TEST_F(FullEncodeQueueTest, EncodeFailureReleasesAdmission) {
+  auto result = Post("/v1/completions", R"({"prompt":"ab","stream":true})");
+  EXPECT_EQ(result.status, 503);
+  EXPECT_NE(result.body.find("tokenizer queue full"), std::string::npos);
+  EXPECT_EQ(state_->inflight(), 0u);
+  EXPECT_EQ(Post("/v1/embeddings", R"({"input":"ab"})").status, 503);
+  EXPECT_EQ(state_->inflight(), 0u);
+}
+
+// The first stream waits for the test to acknowledge cancellation. Later
+// submissions complete normally so a broken admission gate cannot hang a test.
+class HeldSessionTest : public HttpServerTest {
+ protected:
+  class Engine : public FakeInferenceService {
+   public:
+    Engine() : FakeInferenceService({97, 98}) {}
+
+    StatusOr<RequestStream> Submit(GenerateRequest request,
+                                   TaskPoster poster) override {
+      if (request.id != 1) {
+        return FakeInferenceService::Submit(std::move(request), std::move(poster));
+      }
+      RequestStreamProducer producer{std::move(poster)};
+      producer.SetAbortHook([this] { cancelled.set_value(); });
+      auto stream = producer.MakeStream();
+      submitted.set_value(producer);
+      return stream;
+    }
+
+    std::promise<RequestStreamProducer> submitted;
+    std::promise<void> cancelled;
+  };
+
+  std::unique_ptr<FakeInferenceService> MakeEngine() override {
+    auto engine = std::make_unique<Engine>();
+    submitted_ = engine->submitted.get_future();
+    cancelled_ = engine->cancelled.get_future();
+    return engine;
+  }
+
+  std::future<RequestStreamProducer> submitted_;
+  std::future<void> cancelled_;
+};
+
+TEST_F(HeldSessionTest, DrainLetsAdmittedRequestFinish) {
+  auto first = std::async(std::launch::async, [this] {
+    return Post("/v1/completions", R"({"prompt":"ab"})");
+  });
+  ASSERT_EQ(submitted_.wait_for(5s), std::future_status::ready);
+  auto producer = submitted_.get();
+  EXPECT_EQ(state_->inflight(), 1u);
+  state_->BeginDrain();
+  EXPECT_EQ(Post("/v1/completions", R"({"prompt":"ab"})").status, 503);
+  EXPECT_EQ(state_->inflight(), 1u);
+
+  StreamEvent terminal;
+  terminal.terminal = true;
+  terminal.reason = FinishReason::kStopped;
+  producer.Push(std::move(terminal));
+  EXPECT_EQ(first.get().status, 200);
+  EXPECT_EQ(state_->inflight(), 0u);
+}
+
+TEST_F(HeldSessionTest, DisconnectKeepsSlotUntilEngineTerminal) {
+  asio::ip::tcp::iostream client;
+  client.expires_after(5s);
+  client.connect("127.0.0.1", std::to_string(kPort));
+  const std::string body = R"({"prompt":"ab","stream":true})";
+  client << "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
+            "Content-Type: application/json\r\nContent-Length: "
+         << body.size() << "\r\n\r\n" << body << std::flush;
+  ASSERT_EQ(submitted_.wait_for(5s), std::future_status::ready);
+  auto producer = submitted_.get();
+  std::string line;
+  std::getline(client, line);
+  EXPECT_NE(line.find("200"), std::string::npos);
+  EXPECT_EQ(state_->inflight(), 1u);
+  EXPECT_EQ(Post("/v1/completions", R"({"prompt":"ab"})").status, 503);
+  EXPECT_EQ(Post("/v1/embeddings", R"({"input":"ab"})").status, 503);
+  EXPECT_EQ(Post("/v1/tokenize", R"({"text":"ab"})").status, 200);
+
+  // Reset the connection after the SSE headers, before the first delta.
+  client.socket().set_option(asio::socket_base::linger(true, 0));
+  client.socket().close();
+  // TCP can accept a write before the reset reaches the server. Keep
+  // producing deltas as a real decode loop would, up to a bounded deadline.
+  const auto cancel_deadline = std::chrono::steady_clock::now() + 5s;
+  while (cancelled_.wait_for(5ms) != std::future_status::ready &&
+         std::chrono::steady_clock::now() < cancel_deadline) {
+    StreamEvent batch;
+    batch.tokens = {97};
+    producer.Push(std::move(batch));
+  }
+  EXPECT_EQ(cancelled_.wait_for(0s), std::future_status::ready);
+  // A second HTTP round trip also lets the failed writer finish its turn.
+  EXPECT_EQ(Post("/v1/completions", R"({"prompt":"ab"})").status, 503);
+  EXPECT_EQ(state_->inflight(), 1u);
+
+  StreamEvent aborted;
+  aborted.terminal = true;
+  aborted.reason = FinishReason::kAborted;
+  producer.Push(std::move(aborted));
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (state_->inflight() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(state_->inflight(), 0u);
+  EXPECT_EQ(Post("/v1/completions", R"({"prompt":"ab"})").status, 200);
+  EXPECT_EQ(state_->inflight(), 0u);
 }
 
 TEST_F(HttpServerTest, CompletionWithoutEngineAnswers404) {

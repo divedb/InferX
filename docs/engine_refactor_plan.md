@@ -1,6 +1,6 @@
 # InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
 
-Step 0 和 Step 1 已完成，见[基线报告](engine_refactor_baseline.md)和下方取消验证记录。Step 2–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+Step 0–2 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 3–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
 
 ## 目标与边界
 
@@ -86,11 +86,17 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 
 ### Step 2 · 分离 HTTP 准入和推理会话
 
-- [ ] 在 src/server/http/completion_handler.h 和 embedding_handler.cc 接管 ServerState::Guard，保持现有解析、校验、准入顺序。删除服务内重复准入，检查 /v1/tokenize 自身的 Guard。
-- [ ] Guard 覆盖整个会话。断连时先取消，再等会话收尾或由独立的在途任务计数跟踪收尾。不能在 handler 返回时让仍需 poster 的回调失去事件循环。
-- [ ] 保留 HTTP 错误映射和 draining 行为。把 admission 失败测试迁到 handler，编码、长度和引擎错误继续由会话测试覆盖。
+- [x] 在 src/server/http/completion_handler.h 和 embedding_handler.cc 接管 ServerState::Guard，保持现有解析、校验、准入顺序。删除服务内重复准入，检查 /v1/tokenize 自身的 Guard。
+- [x] Guard 覆盖整个会话。断连时先取消，再等会话收尾或由独立的在途任务计数跟踪收尾。不能在 handler 返回时让仍需 poster 的回调失去事件循环。
+- [x] 保留 HTTP 错误映射和 draining 行为。把 admission 失败测试迁到 handler，编码、长度和引擎错误继续由会话测试覆盖。
 
 **验收**：max_inflight_requests 为 1 时，首个请求阻塞期间第二个被拒绝。首个请求正常完成、编码失败或断连后，计数都能归零。排空期间不接收新推理。
+
+**验证记录**（2026-12-12）
+
+- HTTP handler 在协议校验成功后获取 Guard。准入失败直接返回 JSON 503 和 `Retry-After: 1`。两个会话服务均已移除 ServerState 依赖。Guard 在同一个锁内检查排空状态并增加计数，分词请求也遵守排空状态。
+- Release 构建及 11 项回归测试通过。HeldSessionTest 的两个回环测试各额外重复 4 次通过。并发上限为 1 时，断连后的会话在引擎返回终态前仍占用名额，终态后计数归零并可再次推理。排空期间拒绝新请求，已接收的请求正常完成。另验证编码队列满时释放名额。
+- 保留现有 `drain_timeout`。排空超时后主动取消所有残余会话的工作仍属于 Step 8。
 
 ### Step 3 · 删除 GenerateRequest，统一移动 Request
 

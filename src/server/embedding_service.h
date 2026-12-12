@@ -11,7 +11,6 @@
 #include "inferx/core/status.h"
 #include "inferx/core/task_poster.h"
 #include "inferx/engine/inference_service.h"
-#include "server/server_state.h"
 #include "server/serving_types.h"
 #include "server/tokenizer_pool.h"
 
@@ -39,15 +38,13 @@ struct EmbeddingEvent {
 
 using EmbeddingStream = EventStream<EmbeddingEvent>;
 
-/// \brief The serving core for embeddings: admission, prompt
+/// \brief The serving core for embeddings: prompt
 ///        preparation, engine submission, and the terminal event
 ///        (docs/server_design.md §5.5). Framework-free; the session
 ///        coroutine runs on the caller's event loop.
 class EmbeddingService {
  public:
   struct Deps {
-    /// Admission + drain coordination (must be non-null).
-    ServerState* state = nullptr;
     /// Prompt encode (must be non-null).
     TokenizerPool* tokenizers = nullptr;
     /// Inference service (non-null — routes register only then).
@@ -61,7 +58,7 @@ class EmbeddingService {
 
   /// \brief Starts one embedding session.
   ///
-  /// Spawns the session coroutine: admission → encode → submit → the
+  /// Spawns the session coroutine: encode → submit → the
   /// terminal event (the vector, or the mapped failure).
   ///
   /// \return The consumer-side stream; never fails synchronously
