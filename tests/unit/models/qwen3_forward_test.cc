@@ -29,106 +29,20 @@
 #include "inferx/models/scratch_arena.h"
 #include "inferx/util/hf_config.h"
 
+#include "synthetic_qwen3.h"
+
 namespace inferx {
 namespace models {
 namespace {
 
 // ---- Tiny architecture ----------------------------------------------------
 
-constexpr int64_t kVocab = 96, kHidden = 256, kLayers = 2, kHeads = 4,
-                  kKvHeads = 2, kHeadDim = 64, kInter = 512, kSeq = 20;
-constexpr int64_t kBlockSize = 16;
-constexpr float kEps = 1e-6f;
-
-struct HostWeight {
-  std::vector<int64_t> shape;
-  std::vector<float> data;
-};
-
-using HostWeights = std::map<std::string, HostWeight>;
-
-// ---- Synthetic checkpoint -------------------------------------------------
-
-HostWeights MakeWeights(unsigned seed) {
-  std::mt19937 rng(seed);
-  std::uniform_real_distribution<float> uniform(-1.f, 1.f);
-  auto fill = [&](HostWeight& w, int64_t fan_in) {
-    const float scale = 1.f / std::sqrt(static_cast<float>(fan_in));
-    for (float& x : w.data) x = uniform(rng) * scale;
-  };
-
-  HostWeights weights;
-  auto add = [&](const std::string& name, std::vector<int64_t> shape) -> HostWeight& {
-    int64_t numel = 1;
-    for (int64_t d : shape) numel *= d;
-    return weights[name] = HostWeight{std::move(shape), std::vector<float>(numel)};
-  };
-
-  fill(add("model.embed_tokens.weight", {kVocab, kHidden}), kHidden);
-  for (int64_t layer = 0; layer < kLayers; ++layer) {
-    const std::string p = "model.layers." + std::to_string(layer);
-    fill(add(p + ".self_attn.q_proj.weight", {kHeads * kHeadDim, kHidden}), kHidden);
-    fill(add(p + ".self_attn.k_proj.weight", {kKvHeads * kHeadDim, kHidden}), kHidden);
-    fill(add(p + ".self_attn.v_proj.weight", {kKvHeads * kHeadDim, kHidden}), kHidden);
-    fill(add(p + ".self_attn.o_proj.weight", {kHidden, kHeads * kHeadDim}),
-         kHeads * kHeadDim);
-    fill(add(p + ".self_attn.q_norm.weight", {kHeadDim}), kHeadDim);
-    fill(add(p + ".self_attn.k_norm.weight", {kHeadDim}), kHeadDim);
-    fill(add(p + ".mlp.gate_proj.weight", {kInter, kHidden}), kHidden);
-    fill(add(p + ".mlp.up_proj.weight", {kInter, kHidden}), kHidden);
-    fill(add(p + ".mlp.down_proj.weight", {kHidden, kInter}), kInter);
-    fill(add(p + ".input_layernorm.weight", {kHidden}), kHidden);
-    fill(add(p + ".post_attention_layernorm.weight", {kHidden}), kHidden);
-  }
-  fill(add("model.norm.weight", {kHidden}), kHidden);
-  return weights;
-}
-
-void WriteCheckpoint(const std::string& dir, const HostWeights& weights) {
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  const std::string config = R"({
-    "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3",
-    "vocab_size": )" + std::to_string(kVocab) + R"(,
-    "hidden_size": )" + std::to_string(kHidden) + R"(,
-    "num_hidden_layers": )" + std::to_string(kLayers) + R"(,
-    "num_attention_heads": )" + std::to_string(kHeads) + R"(,
-    "num_key_value_heads": )" + std::to_string(kKvHeads) + R"(,
-    "head_dim": )" + std::to_string(kHeadDim) + R"(,
-    "intermediate_size": )" + std::to_string(kInter) + R"(,
-    "max_position_embeddings": 128, "rms_norm_eps": 1e-06,
-    "rope_theta": 10000.0, "tie_word_embeddings": true,
-    "eos_token_id": 95, "torch_dtype": "bfloat16"
-  })";
-  { std::ofstream(dir + "/config.json") << config; }
-
-  // Every tensor stored BF16; the loader byte-copies into the model.
-  std::string body, entries;
-  int64_t offset = 0;
-  for (const auto& [name, weight] : weights) {
-    std::vector<uint16_t> bits(weight.data.size());
-    for (size_t i = 0; i < weight.data.size(); ++i) {
-      const uint32_t raw = std::bit_cast<uint32_t>(weight.data[i]);
-      bits[i] = static_cast<uint16_t>((raw + 0x7fff + ((raw >> 16) & 1)) >> 16);
-    }
-    const int64_t bytes = static_cast<int64_t>(bits.size()) * 2;
-    if (!entries.empty()) entries += ",";
-    entries += "\"" + name + "\": {\"dtype\": \"BF16\", \"shape\": [";
-    for (size_t d = 0; d < weight.shape.size(); ++d) {
-      entries += (d ? "," : "") + std::to_string(weight.shape[d]);
-    }
-    entries += "], \"data_offsets\": [" + std::to_string(offset) + ", " +
-               std::to_string(offset + bytes) + "]}";
-    body.append(reinterpret_cast<const char*>(bits.data()), bits.size() * 2);
-    offset += bytes;
-  }
-  const std::string header = "{" + entries + "}";
-  const uint64_t header_size = header.size();
-  std::string framed(8, '\0');
-  std::memcpy(framed.data(), &header_size, 8);
-  framed += header + body;
-  std::ofstream(dir + "/model.safetensors", std::ios::binary) << framed;
-}
+constexpr int64_t kVocab = kSyntheticVocab, kHidden = kSyntheticHidden,
+                  kLayers = kSyntheticLayers, kHeads = kSyntheticHeads,
+                  kKvHeads = kSyntheticKvHeads, kHeadDim = kSyntheticHeadDim,
+                  kInter = kSyntheticInter, kSeq = 20;
+constexpr int64_t kBlockSize = kSyntheticBlockSize;
+constexpr float kEps = kSyntheticEps;
 
 // ---- FP32 CPU reference ---------------------------------------------------
 
@@ -413,8 +327,8 @@ class Qwen3ForwardTest : public ::testing::Test {
  protected:
   void SetUp() override {
     dir_ = ::testing::TempDir() + "/inferx_qwen3_forward";
-    weights_ = MakeWeights(/*seed=*/20261009);
-    WriteCheckpoint(dir_, weights_);
+    weights_ = MakeSyntheticWeights(/*seed=*/20261009);
+    WriteSyntheticCheckpoint(dir_, weights_);
     std::mt19937 rng(7);
     for (int i = 0; i < kSeq; ++i) ids_.push_back(static_cast<int32_t>(rng() % kVocab));
   }

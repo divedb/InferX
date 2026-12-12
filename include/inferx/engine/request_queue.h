@@ -56,6 +56,22 @@ class RequestQueue {
   ///                   every consumer waiting on its terminal.
   std::optional<Request> Erase(uint64_t request_id);
 
+  /// \brief Finds a queued request by id (the scheduler's backpressure
+  ///        resume path). Borrowed — invalid after the next queue
+  ///        mutation.
+  ///
+  /// \param request_id The request to find.
+  /// \return           The queued request, or nullptr.
+  Request* Find(uint64_t request_id);
+
+  /// \brief True when some queued request is not backpressure-paused.
+  bool HasUnpaused() const {
+    for (const Request& request : requests_) {
+      if (!request.IsPaused()) return true;
+    }
+    return false;
+  }
+
   /// \brief True when no requests are queued.
   bool empty() const { return requests_.empty(); }
   /// \brief Returns the number of queued requests.

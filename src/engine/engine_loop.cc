@@ -21,6 +21,7 @@ EngineLoop::EngineLoop(SchedulerConfig config, std::vector<TokenId> eos_token_id
                        attn::AttentionRuntime& attention,
                        std::unique_ptr<StepExecutor> executor)
     : queue_(static_cast<std::size_t>(config.queue_capacity)),
+      max_pending_tokens_(config.max_pending_tokens),
       executor_(std::move(executor)),
       scheduler_(std::make_unique<Scheduler>(config, std::move(eos_token_ids),
                                               attention)) {}
@@ -33,9 +34,11 @@ void EngineLoop::Run() {
   Status fatal = OkStatus();
   for (;;) {
     // Sleep until a command arrives, stop is requested, or the
-    // scheduler holds requests (evaluated under the queue's lock; the
-    // scheduler is engine-thread-confined).
-    queue_.WaitUntilReady([this] { return scheduler_->HasRequests(); });
+    // scheduler holds schedulable work — backpressure-paused requests
+    // are inert, so an all-paused engine waits for the consumer's
+    // drain to enqueue the resume (evaluated under the queue's lock;
+    // the scheduler is engine-thread-confined).
+    queue_.WaitUntilReady([this] { return scheduler_->HasSchedulableRequests(); });
 
     const Status step = StepOnce();
     if (!step.ok()) {
@@ -79,6 +82,7 @@ Status EngineLoop::StepOnce() {
     // Token batches first; FinishPass below delivers the terminal
     // after them, in order, on the same stream.
     outputs_.PumpTokens(*result);
+    ApplyBackpressure(*result);
   }
 
   // The finish pass runs on EVERY iteration — including (and
@@ -105,6 +109,10 @@ void EngineLoop::DrainCommands() {
       // flows through the finish pass of this (or the next) step.
       const std::uint64_t ids[] = {cancel->id};
       scheduler_->AbortRequests(absl::MakeConstSpan(ids));
+    } else if (auto* resume = std::get_if<ResumeCommand>(&command)) {
+      // The consumer drained below cap/2 — un-hold the request. A
+      // dead id (finished/aborted meanwhile) is a no-op.
+      scheduler_->SetPaused(resume->id, /*paused=*/false);
     } else if (std::get_if<StopCommand>(&command) != nullptr) {
       stop_ = true;
       // Draining the stop must also stop the queue itself: later
@@ -131,6 +139,25 @@ void EngineLoop::SubmitToScheduler(SubmitCommand& submit) {
     OutputProcessor::DeliverError(submit.producer, admitted);
     INFERX_LOG(WARNING) << "engine rejected request " << submit.request.id
                         << ": " << admitted;
+  }
+}
+
+void EngineLoop::ApplyBackpressure(const ModelRunnerOutput& result) {
+  if (max_pending_tokens_ <= 0) return;
+  for (const SampledTokens& sample : result.samples) {
+    if (sample.token_ids.empty()) continue;
+    const RequestId id = sample.request_id;
+    if (outputs_.PendingTokens(id) <= max_pending_tokens_) continue;
+    if (!scheduler_->SetPaused(id, /*paused=*/true)) continue;
+    // Resume path: the consumer's pop that drains the backlog below
+    // cap/2 fires the hook once — it relays the resume through the
+    // command queue (the drain runs on the consumer's thread, so the
+    // engine thread is woken like any other producer).
+    outputs_.ArmDrain(id, max_pending_tokens_ / 2,
+                      [this, id] { (void)queue_.Push(ResumeCommand{id}); });
+    INFERX_VLOG(1) << "engine paused request " << id
+                   << " (output backlog over " << max_pending_tokens_
+                   << " tokens)";
   }
 }
 

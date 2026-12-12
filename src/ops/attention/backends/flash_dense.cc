@@ -37,13 +37,12 @@ Tensor Flat1D(const std::int32_t* data, std::int64_t count, Device device) {
 class FlashDenseKernel final : public Kernel {
  public:
   FlashDenseKernel(AttentionSpec spec, AttentionParams params, Tensor key_cache,
-                   Tensor value_cache, std::int64_t block_size, std::int64_t max_tokens)
+                   Tensor value_cache, std::int64_t block_size)
       : spec_(std::move(spec)),
         params_(params),
         key_cache_(std::move(key_cache)),
         value_cache_(std::move(value_cache)),
-        block_size_(block_size),
-        max_tokens_(max_tokens) {}
+        block_size_(block_size) {}
 
   [[nodiscard]] Status Run(const RunArgs& args) const noexcept override {
     if (args.in.q.rank != 3) {
@@ -100,46 +99,33 @@ class FlashDenseKernel final : public Kernel {
                                                params_.page_stride_elements));
     }
 
-    // The wrappers' contract: the plan buffer is caller-sized once
-    // ([3 * max_tokens + 1], docs on AttentionPlanWorkspace) and each step
-    // begins with BeginAttentionStep, which flags the plan for rebuild.
-    if (!ws_.plan.has_value()) {
-      INFERX_ASSIGN_OR_RETURN(auto plan, Tensor::Empty(DataType::kInt32,
-                                                        Shape({3 * max_tokens_ + 1}), device));
-      ws_.plan = std::move(plan);
+    // The step-open ran in AttentionRuntime::BeginStep; the plan buffer
+    // and selection state are runtime-owned and arrive on the args —
+    // Run is strict const/no-alloc, the graph-capture contract
+    // (docs/design_review.md §5.7).
+    if (args.plan_ws == nullptr) {
+      return InternalError("flash kernel needs the group's plan workspace");
     }
-    INFERX_RETURN_IF_ERROR(ops::BeginAttentionStep(args.ctx, kv_indptr, last_page_len,
-                                                   block_size_, tokens, args.meta.num_reqs,
-                                                   ws_));
 
     // The FlashInfer plan is rebuilt from host mirrors of the query
     // extents; the BatchDesc carried on the step provides them.
     if (args.desc == nullptr) {
       return InternalError("flash kernel needs the step's BatchDesc host mirror");
     }
-    host_qo_.assign(args.desc->query_lens.begin(),
-                    args.desc->query_lens.begin() + args.meta.num_reqs);
-    host_qo_scratch_.assign(host_qo_.begin(), host_qo_.end());
-    // PagedAttention takes qo_indptr (prefix sums); build it host-side.
-    host_qo_.clear();
-    host_qo_.push_back(0);
-    std::int32_t running = 0;
-    for (std::int32_t len : host_qo_scratch_) {
-      running += len;
-      host_qo_.push_back(running);
-    }
 
     return ops::PagedAttention(args.ctx, q, qo_indptr, kv_indptr, kv_indices,
-                               last_page_len, absl::MakeConstSpan(host_qo_),
+                               last_page_len,
+                               args.desc->query_lens.subspan(
+                                   0, static_cast<size_t>(args.meta.num_reqs)),
                                args.meta.num_reqs, key_cache_, value_cache_, block_size_,
-                               params_, ws_, out);
+                               params_, *args.plan_ws, out);
   }
 
   [[nodiscard]] KvUpdateMode GetKvUpdateMode() const noexcept override {
     return KvUpdateMode::kSeparate;
   }
   [[nodiscard]] std::size_t WorkspaceBytes(const EngineLimits&) const noexcept override {
-    return 0;  // The ops wrappers own their plan and split-decode buffers.
+    return 0;  // Plan buffers live on the runtime's per-group workspace.
   }
 
  private:
@@ -148,11 +134,6 @@ class FlashDenseKernel final : public Kernel {
   Tensor key_cache_;
   Tensor value_cache_;
   std::int64_t block_size_;
-  std::int64_t max_tokens_;
-  /// Plan state shared across steps; the wrappers mutate it lazily.
-  mutable ops::AttentionPlanWorkspace ws_;
-  mutable std::vector<std::int32_t> host_qo_;
-  mutable std::vector<std::int32_t> host_qo_scratch_;
 };
 
 constexpr Capability kFlashDenseCapability{
@@ -165,7 +146,11 @@ constexpr Capability kFlashDenseCapability{
     .layouts = EnumSet<KvPageLayout>{KvPageLayout::kKvPlanarNhd},
     .phases = {.decode_only = true, .prefill_only = true, .mixed = true},
     .kv_update = KvUpdateMode::kSeparate,
-    .graph = GraphSupport::kNever,
+    // Uniform decode-only batches replay: every kernel operand is a
+    // persistent buffer (pool views, group metadata, the runtime plan)
+    // whose per-step contents are refreshed outside the graph
+    // (docs/design_review.md §5.7).
+    .graph = GraphSupport::kUniformDecode,
     .min_sm = 70,
 };
 
@@ -226,13 +211,12 @@ StatusOr<std::unique_ptr<Kernel>> FlashDenseBackend::CreateKernel(
   INFERX_RETURN_IF_ERROR(value.status());
 
   return std::make_unique<FlashDenseKernel>(spec, params, std::move(*key),
-                                            std::move(*value), view.block_tokens,
-                                            limits.max_tokens);
+                                            std::move(*value), view.block_tokens);
 }
 
 StatusOr<std::unique_ptr<MetadataBuilder>> FlashDenseBackend::CreateBuilder(
     const AttentionSpec&, const EngineLimits&) const {
-  return MakeCommonBuilder(GraphSupport::kNever);
+  return MakeCommonBuilder(GraphSupport::kUniformDecode);
 }
 
 }  // namespace inferx::attn

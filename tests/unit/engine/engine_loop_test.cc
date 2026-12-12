@@ -390,6 +390,75 @@ TEST_F(EngineLoopTest, ExecutorFailureReturnsFatalStatus) {
   EXPECT_EQ(fatal.message(), "injected executor failure");
 }
 
+TEST_F(EngineLoopTest, BackpressurePausesAndResumesOnDrain) {
+  // docs/design_review.md §5.6: a stream backlog above
+  // max_pending_tokens yields the request from scheduling; the
+  // consumer draining below cap/2 fires the armed drain hook, which
+  // resumes the request through the command queue.
+  SchedulerConfig config;
+  config.max_pending_tokens = 4;
+  loop_ = std::make_unique<EngineLoop>(
+      config, std::vector<TokenId>{kEos}, *runtime_,
+      std::make_unique<EchoExecutor>(kToken));
+
+  // QueuedPoster accumulates the events the engine pushes — pending
+  // grows by one token per step, nothing is consumed.
+  QueuedPoster poster;
+  RequestStream stream = Submit(1, {1, 2, 3}, /*max_tokens=*/8, poster.poster());
+
+  // Five steps put five tokens in flight (5 > cap 4): the loop pauses
+  // the request and arms the drain hook at cap/2 = 2.
+  for (int i = 0; i < 5; ++i) ASSERT_TRUE(loop_->StepOnce().ok());
+  EXPECT_TRUE(loop_->scheduler().IsPaused(1));
+  EXPECT_EQ(loop_->outputs().PendingTokens(1), 5);
+
+  // A paused request yields the step — no new token lands, and with
+  // nothing else runnable the engine would block on the command
+  // queue (the resume arrives there, like any other command).
+  ASSERT_TRUE(loop_->StepOnce().ok());
+  EXPECT_EQ(loop_->outputs().PendingTokens(1), 5);
+  EXPECT_FALSE(loop_->scheduler().HasSchedulableRequests());
+
+  // Drain below cap/2: the fourth pop leaves 1 pending, firing the
+  // hook once — it pushes the ResumeCommand onto the queue.
+  for (int i = 0; i < 4; ++i) ASSERT_TRUE(Take(stream).has_value());
+  EXPECT_EQ(loop_->outputs().PendingTokens(1), 1);
+
+  // The resume drains with the next step; the request generates again.
+  ASSERT_TRUE(loop_->StepOnce().ok());
+  EXPECT_FALSE(loop_->scheduler().IsPaused(1));
+  EXPECT_EQ(loop_->outputs().PendingTokens(1), 2);
+
+  // The pause was a yield, not a preemption: the request still runs
+  // to its normal length cap — 8 tokens total.
+  ASSERT_TRUE(RunToQuiescence().ok());
+  std::int64_t tokens = 4;  // Already popped above.
+  std::optional<StreamEvent> terminal;
+  while (auto event = Take(stream)) {
+    tokens += static_cast<std::int64_t>(event->tokens.size());
+    if (event->terminal) terminal = event;
+  }
+  ASSERT_TRUE(terminal.has_value());
+  EXPECT_EQ(terminal->reason, FinishReason::kLengthCapped);
+  EXPECT_EQ(tokens, 8);
+}
+
+TEST_F(EngineLoopTest, BackpressureDisabledNeverPauses) {
+  // max_pending_tokens <= 0 turns the whole mechanism off.
+  SchedulerConfig config;
+  config.max_pending_tokens = 0;
+  loop_ = std::make_unique<EngineLoop>(
+      config, std::vector<TokenId>{kEos}, *runtime_,
+      std::make_unique<EchoExecutor>(kToken));
+
+  QueuedPoster poster;
+  RequestStream stream = Submit(1, {1, 2, 3}, /*max_tokens=*/8, poster.poster());
+  for (int i = 0; i < 8; ++i) ASSERT_TRUE(loop_->StepOnce().ok());
+  EXPECT_FALSE(loop_->scheduler().IsPaused(1));
+  EXPECT_TRUE(loop_->scheduler().HasSchedulableRequests() ||
+              !loop_->scheduler().HasRequests());
+}
+
 // ---- The threaded Run() path ---------------------------------------------
 
 TEST_F(EngineLoopTest, RunWakesOnSubmitAndDeliversAcrossThreads) {

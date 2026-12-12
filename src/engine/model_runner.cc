@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "engine/rank_executor.h"
+#include "inferx/cache/kv_block_pool.h"
 #include "inferx/dist/nccl_comm.h"
 #include "inferx/engine/worker.h"
 #include "inferx/models/registry.h"
@@ -283,11 +284,123 @@ Status ModelRunner::InitializeKVCache(int64_t kv_bytes, const CacheConfig& cache
   return OkStatus();
 }
 
-Status ModelRunner::CaptureGraphs(const ExecutionConfig& execution) const {
-  if (execution.enable_cuda_graphs) {
-    return UnimplementedError("CUDA graph replay is not wired into the new model layer yet");
+Status ModelRunner::CaptureGraphs(const ExecutionConfig& execution) {
+  if (!execution.enable_cuda_graphs) return OkStatus();
+  if (!model_ || !attention_ || !scratch_ || !input_batch_) {
+    return FailedPreconditionError("graph capture requires an initialized runner");
   }
-  return OkStatus();
+  GraphApi* graphs = runtime_->Graphs();
+  if (graphs == nullptr) {
+    return UnimplementedError("the device runtime has no graph support");
+  }
+  if (!attention_->SupportsUniformDecode()) {
+    return UnimplementedError("an attention backend rejects uniform-decode capture");
+  }
+  if (max_num_seqs_ <= 0) return OkStatus();
+
+  // The capture ladder: powers of two up to max_num_seqs_ plus the top
+  // itself; a smaller decode batch replays padded to the nearest size.
+  decode_graphs_.clear();
+  std::vector<int64_t> sizes;
+  for (int64_t bs = 1; bs <= max_num_seqs_; bs *= 2) sizes.push_back(bs);
+  if (sizes.back() != max_num_seqs_) sizes.push_back(max_num_seqs_);
+  for (const int64_t bs : sizes) {
+    INFERX_ASSIGN_OR_RETURN(DecodeGraph graph, CaptureDecodeGraph(bs));
+    decode_graphs_.push_back(std::move(graph));
+  }
+  return runtime_->Streams().SynchronizeStream(stream_);
+}
+
+StatusOr<ModelRunner::DecodeGraph> ModelRunner::CaptureDecodeGraph(int64_t bs) {
+  const ModelSpec& spec = model_->GetModelSpec();
+  const Device device = runtime_->device();
+  const int64_t block_size = attention_->GetPlan().block_size;
+  const size_t count = static_cast<size_t>(bs);
+
+  // Persistent IO tensors: the recorded kernels bind these addresses,
+  // so replayed steps write inputs into them and read logits back.
+  INFERX_ASSIGN_OR_RETURN(Tensor token_ids,
+                          Tensor::Empty(DataType::kInt32, Shape({bs}), device));
+  INFERX_ASSIGN_OR_RETURN(Tensor positions,
+                          Tensor::Empty(DataType::kInt32, Shape({bs}), device));
+  INFERX_ASSIGN_OR_RETURN(Tensor sample_rows,
+                          Tensor::Empty(DataType::kInt32, Shape({bs}), device));
+  INFERX_ASSIGN_OR_RETURN(
+      Tensor logits, Tensor::Empty(spec.dtype, Shape({bs, spec.vocab_size}), device));
+
+  std::vector<int32_t> zeros(count, 0);
+  std::vector<int32_t> identity(count);
+  for (size_t i = 0; i < count; ++i) identity[i] = static_cast<int32_t>(i);
+  INFERX_RETURN_IF_ERROR(runtime_->Memory().CopyAsync(
+      token_ids.Data(), zeros.data(), count * sizeof(int32_t), CopyKind::kHostToDevice, stream_));
+  INFERX_RETURN_IF_ERROR(runtime_->Memory().CopyAsync(
+      positions.Data(), zeros.data(), count * sizeof(int32_t), CopyKind::kHostToDevice, stream_));
+  // Uniform decode gathers one row per sequence: its own token slot.
+  INFERX_RETURN_IF_ERROR(runtime_->Memory().CopyAsync(
+      sample_rows.Data(), identity.data(), count * sizeof(int32_t),
+      CopyKind::kHostToDevice, stream_));
+
+  INFERX_ASSIGN_OR_RETURN(
+      Tensor hidden,
+      Tensor::Empty(spec.dtype, Shape({bs, spec.hidden_size}), scratch_.get()));
+
+  // The synthetic batch: `bs` one-token sequences whose page tables
+  // point at kNullBlockId — the pool's reserved sink, never allocated
+  // and never part of a live sequence's table.
+  const std::vector<int32_t> ones(count, 1);
+  const std::vector<BlockId> null_pages(count, KvBlockPool::kNullBlockId);
+  attn::BatchDesc desc;
+  desc.num_reqs = static_cast<std::int32_t>(bs);
+  desc.num_tokens = static_cast<std::int32_t>(bs);
+  desc.num_decodes = static_cast<std::int32_t>(bs);
+  desc.num_decode_tokens = static_cast<std::int32_t>(bs);
+  desc.max_query_len = 1;
+  desc.max_seq_len = 1;
+  desc.block_size = static_cast<std::int32_t>(block_size);
+  desc.uniform_query_len = true;
+  desc.query_lens = ones;
+  desc.seq_lens = ones;
+  desc.positions = zeros;
+  for (std::uint16_t g = 0; g < attention_->NumGroups(); ++g) {
+    desc.block_ids[g] = null_pages;
+    desc.block_ids_num_pages[g] = static_cast<std::int32_t>(count);
+  }
+  INFERX_ASSIGN_OR_RETURN(attn::StepContext step, attention_->BeginStep(desc, *op_));
+
+  StepInputs inputs;
+  inputs.token_ids = token_ids;
+  inputs.positions = positions;
+
+  // Record Forward + ComputeLogits: everything they touch is persistent
+  // (weights, pool views, group metadata buffers, this step's IO), and
+  // per-activation scratch comes from the frozen arena — its addresses
+  // are a pure function of the allocation sequence (scratch_arena.h).
+  GraphApi* graphs = runtime_->Graphs();
+  INFERX_RETURN_IF_ERROR(graphs->BeginCapture(stream_, CaptureMode::kThreadLocal));
+  ForwardContext ctx(*op_, step, *comm_, *scratch_, absl::MakeConstSpan(ops_));
+  const Status captured = [&]() -> Status {
+    INFERX_RETURN_IF_ERROR(model_->Forward(ctx, inputs, hidden));
+    return model_->ComputeLogits(ctx, hidden, sample_rows, logits);
+  }();
+  INFERX_ASSIGN_OR_RETURN(OwnedGraphExec exec,
+                          graphs->EndCaptureAndInstantiate(stream_));
+  INFERX_RETURN_IF_ERROR(captured);
+
+  DecodeGraph graph(bs, std::move(token_ids), std::move(positions),
+                    std::move(sample_rows), std::move(logits));
+  graph.exec = std::move(exec);
+  return graph;
+}
+
+ModelRunner::DecodeGraph* ModelRunner::PickGraph(const attn::BatchDesc& desc) {
+  if (decode_graphs_.empty() || desc.num_prefills != 0 ||
+      desc.max_query_len != 1) {
+    return nullptr;
+  }
+  for (DecodeGraph& graph : decode_graphs_) {
+    if (graph.batch_size >= desc.num_reqs) return &graph;
+  }
+  return nullptr;
 }
 
 Status ModelRunner::RunStep(const SchedulerOutput& step, ModelRunnerOutput* out) {
@@ -338,15 +451,6 @@ Status ModelRunner::RunStep(const SchedulerOutput& step, ModelRunnerOutput* out)
     prompt_lens.push_back(input_batch_->NumTokens(row));
   }
 
-  INFERX_ASSIGN_OR_RETURN(Tensor ids_tensor, UploadInt32(*runtime_, stream_, input_ids));
-  INFERX_ASSIGN_OR_RETURN(Tensor positions_tensor, UploadInt32(*runtime_, stream_, positions));
-  INFERX_ASSIGN_OR_RETURN(Tensor sample_rows_tensor,
-                          UploadInt32(*runtime_, stream_, sample_rows));
-
-  StepInputs inputs;
-  inputs.token_ids = std::move(ids_tensor);
-  inputs.positions = std::move(positions_tensor);
-
   // The batch description over the facade's own tables; decodes-first
   // ordering is the scheduler's contract.
   attn::BatchDesc desc;
@@ -362,6 +466,10 @@ Status ModelRunner::RunStep(const SchedulerOutput& step, ModelRunnerOutput* out)
   desc.num_decode_tokens = desc.num_decodes;
   desc.num_prefills = desc.num_reqs - desc.num_decodes;
   desc.num_prefill_tokens = desc.num_tokens - desc.num_decode_tokens;
+  desc.uniform_query_len =
+      std::adjacent_find(query_lens.begin(), query_lens.end(),
+                         [](int32_t a, int32_t b) { return a != b; }) ==
+      query_lens.end();
   // The batch description over the scheduler's published snapshot: the
   // runner never reads the live facade tables for a step in flight
   // (docs/attention.md §9).
@@ -393,27 +501,95 @@ Status ModelRunner::RunStep(const SchedulerOutput& step, ModelRunnerOutput* out)
     }
     std::fprintf(stderr, "\n");
   }
-  INFERX_ASSIGN_OR_RETURN(attn::StepContext step_ctx, attention_->BeginStep(desc, *op_));
-
   const ModelSpec& spec = model_->GetModelSpec();
-  ForwardContext ctx(*op_, step_ctx, *comm_, *scratch_, absl::MakeConstSpan(ops_));
-  INFERX_ASSIGN_OR_RETURN(
-      Tensor hidden,
-      Tensor::Empty(spec.dtype, Shape({static_cast<int64_t>(total_new), spec.hidden_size}),
-                    scratch_.get()));
-  INFERX_RETURN_IF_ERROR(model_->Forward(ctx, inputs, hidden));
-  INFERX_ASSIGN_OR_RETURN(
-      Tensor logits,
-      Tensor::Empty(spec.dtype, Shape({static_cast<int64_t>(batch.size()), spec.vocab_size}),
-                    scratch_.get()));
-  INFERX_RETURN_IF_ERROR(model_->ComputeLogits(ctx, hidden, sample_rows_tensor, logits));
+  StatusOr<Tensor> logits = [&]() -> StatusOr<Tensor> {
+    if (DecodeGraph* graph = PickGraph(desc)) {
+      // Graph replay (docs/design_review.md §5.7): the step's decode
+      // batch pads up to the captured size — each pad row is a
+      // one-token sequence paged at kNullBlockId, so the kernels see a
+      // well-formed uniform batch; pad logits are sliced off below.
+      const int64_t bs = graph->batch_size;
+      const int64_t num_reqs = static_cast<int64_t>(batch.size());
+      std::vector<int32_t> pad_ids(input_ids), pad_pos(positions),
+          pad_seqs(seq_lens);
+      pad_ids.resize(bs, 0);
+      pad_pos.resize(bs, 0);
+      pad_seqs.resize(bs, 1);
+      const std::vector<int32_t> pad_query(static_cast<size_t>(bs), 1);
+      attn::BatchDesc padded = desc;
+      padded.num_reqs = static_cast<std::int32_t>(bs);
+      padded.num_tokens = static_cast<std::int32_t>(bs);
+      padded.num_decodes = static_cast<std::int32_t>(bs);
+      padded.num_decode_tokens = static_cast<std::int32_t>(bs);
+      padded.query_lens = pad_query;
+      padded.seq_lens = pad_seqs;
+      padded.positions = pad_pos;
+      std::vector<std::vector<BlockId>> padded_tables(num_groups);
+      for (std::uint16_t g = 0; g < num_groups; ++g) {
+        const std::vector<int32_t>& table =
+            step.group_block_ids[static_cast<size_t>(
+                g < kMaxSchedulerGroups ? g : 0)];
+        padded_tables[g] = table;
+        padded_tables[g].insert(padded_tables[g].end(),
+                                static_cast<size_t>(bs - num_reqs),
+                                KvBlockPool::kNullBlockId);
+        padded.block_ids[g] = padded_tables[g];
+        padded.block_ids_num_pages[g] =
+            static_cast<std::int32_t>(padded_tables[g].size());
+      }
+      INFERX_ASSIGN_OR_RETURN(attn::StepContext step_ctx,
+                              attention_->BeginStep(padded, *op_));
+      INFERX_RETURN_IF_ERROR(runtime_->Memory().CopyAsync(
+          graph->token_ids.Data(), pad_ids.data(), bs * sizeof(int32_t),
+          CopyKind::kHostToDevice, stream_));
+      INFERX_RETURN_IF_ERROR(runtime_->Memory().CopyAsync(
+          graph->positions.Data(), pad_pos.data(), bs * sizeof(int32_t),
+          CopyKind::kHostToDevice, stream_));
+      INFERX_RETURN_IF_ERROR(
+          runtime_->Graphs()->LaunchGraph(graph->exec.Get(), stream_));
+      return graph->logits.Slice(0, num_reqs);
+    }
+
+    INFERX_ASSIGN_OR_RETURN(Tensor ids_tensor,
+                            UploadInt32(*runtime_, stream_, input_ids));
+    INFERX_ASSIGN_OR_RETURN(Tensor positions_tensor,
+                            UploadInt32(*runtime_, stream_, positions));
+    INFERX_ASSIGN_OR_RETURN(Tensor sample_rows_tensor,
+                            UploadInt32(*runtime_, stream_, sample_rows));
+    StepInputs inputs;
+    inputs.token_ids = std::move(ids_tensor);
+    inputs.positions = std::move(positions_tensor);
+
+    INFERX_ASSIGN_OR_RETURN(attn::StepContext step_ctx,
+                            attention_->BeginStep(desc, *op_));
+    ForwardContext ctx(*op_, step_ctx, *comm_, *scratch_, absl::MakeConstSpan(ops_));
+    INFERX_ASSIGN_OR_RETURN(
+        Tensor hidden,
+        Tensor::Empty(spec.dtype, Shape({static_cast<int64_t>(total_new), spec.hidden_size}),
+                      scratch_.get()));
+    INFERX_RETURN_IF_ERROR(model_->Forward(ctx, inputs, hidden));
+    INFERX_ASSIGN_OR_RETURN(
+        Tensor eager_logits,
+        Tensor::Empty(spec.dtype, Shape({static_cast<int64_t>(batch.size()), spec.vocab_size}),
+                      scratch_.get()));
+    INFERX_RETURN_IF_ERROR(
+        model_->ComputeLogits(ctx, hidden, sample_rows_tensor, eager_logits));
+    return eager_logits;
+  }();
+  INFERX_RETURN_IF_ERROR(logits.status());
 
   if (capture_logits_) {
     // Snapshot into ordinary device memory: the scratch block returns to
-    // the step pool when the step's tensors go out of scope.
+    // the step pool when the step's tensors go out of scope. The copy is
+    // stream-ordered — a blocking memcpy would race the step's kernels
+    // (the work stream is cudaStreamNonBlocking, so the legacy default
+    // stream does not serialize with it; fatal under graph replay, where
+    // the whole step is one launch).
     INFERX_ASSIGN_OR_RETURN(Tensor snapshot,
-                            Tensor::Empty(spec.dtype, logits.GetShape(), op_->GetDevice()));
-    INFERX_RETURN_IF_ERROR(logits.CopyTo(snapshot));
+                            Tensor::Empty(spec.dtype, logits->GetShape(), op_->GetDevice()));
+    INFERX_RETURN_IF_ERROR(runtime_->Memory().CopyAsync(
+        snapshot.Data(), logits->Data(), static_cast<size_t>(snapshot.NBytes()),
+        CopyKind::kDeviceToDevice, stream_));
     captured_logits_.push_back(std::move(snapshot));
   }
 
@@ -441,7 +617,7 @@ Status ModelRunner::RunStep(const SchedulerOutput& step, ModelRunnerOutput* out)
     sampling::SamplingMetadata metadata =
         sampling::SamplingMetadata::Build(spec.vocab_size, absl::MakeConstSpan(rows));
     INFERX_ASSIGN_OR_RETURN(sampling::SamplerOutput result,
-                            sampler_->Sample(*op_, logits, metadata));
+                            sampler_->Sample(*op_, *logits, metadata));
     // Readback through the page-locked staging buffer: the async copy is
     // genuinely asynchronous, and the event recorded after it is the
     // only thing the host waits on — the stream itself stays free for

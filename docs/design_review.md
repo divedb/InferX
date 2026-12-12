@@ -24,8 +24,8 @@ coro_http HttpServer → routes → CompletionHttpHandler (OpenAI 协议解析)
       → token pump → DecodeTokens → SSE
 ```
 
-- `ServerStack::Create` 中 `EngineCore::Create` 被注释掉
-  （`src/server/server_stack.cc:98-101`），completion/embedding 路由不注册。
+- `ServeApp::Create` 中 `EngineCore::Create` 被注释掉
+  （`src/server/serve_app.cc:98-101`），completion/embedding 路由不注册。
 - `EngineCore::Submit` 对每个请求走正常的 terminal 路径失败
   （`src/engine/engine_core.cc:33-62`，UnimplementedError）。
 - `RequestStop` / `WaitStopped` / `Cancel` / `SetFailureHook` 全部是 TODO。
@@ -40,7 +40,7 @@ RunWorker (worker_main.cc, fork 出的进程) → Scheduler + ModelRunner(→Wor
 
 - `RunWorker`（`src/dist/worker_main.cc`）只被测试和 benchmark patch 引用，
   `apps/main.cc` 的 CLI 路径不经过它。
-- `ServerStack` 注释说"未来用 worker_main 的循环当 engine 线程体"
+- `ServeApp` 注释说"未来用 worker_main 的循环当 engine 线程体"
   ——但这两个契约根本不兼容：
   - worker_main 是阻塞式 IPC 轮询循环（忙轮询 / 1s 长阻塞）；
   - 每 token 跨进程一次 mutex+condvar；
@@ -426,7 +426,7 @@ DoD（"既有 ctest 全绿"）无从判定。
   engine 线程**，修 P2-11）；`Cancel()` 入队；`RequestStop/WaitStopped`
   置 stop + 唤醒 + join。
 - `src/engine/CMakeLists.txt`：SRCS 加 `output_processor.cc`。
-- `src/server/server_stack.cc`：恢复 98–101 行被注释的 `EngineCore::Create`。
+- `src/server/serve_app.cc`：恢复 98–101 行被注释的 `EngineCore::Create`。
 
 **ThreadMain 骨架**：
 
@@ -464,14 +464,14 @@ outputs_.FailAll(fatal_status);   // 异常退出兜底
   ResourceExhausted；失败钩子→FailAll 后每个流收到 kError；
 - 新增 `tests/unit/engine/command_queue_test.cc`（阻塞唤醒 / 满拒 / Stop）、
   `tests/unit/engine/output_processor_test.cc`（注册/遗忘、事件形状）；
-- `tests/server/server_stack_test.cc`：塞真 EngineCore，completion 路由 200。
+- `tests/server/serve_app_test.cc`：塞真 EngineCore，completion 路由 200。
 
 **实施结果（2026-12-11，已完成）**：
 
 | 项 | 结果 |
 | --- | --- |
 | 新增 | `command_queue.h`、`engine_loop.h/.cc`、`output_processor.h/.cc` + 3 个测试文件 |
-| 修改 | `engine_core.h/.cc`（Impl + 真线程，stub 路径保留为 CreateForTest）、`server_stack.cc`（接线）、`request_queue.h/.cc`、`scheduler.cc`、`embedding_service.cc`、CMake×2 |
+| 修改 | `engine_core.h/.cc`（Impl + 真线程，stub 路径保留为 CreateForTest）、`serve_app.cc`（接线）、`request_queue.h/.cc`、`scheduler.cc`、`embedding_service.cc`、CMake×2 |
 | 构建 | ✅ 零错误 |
 | 测试 | **48 / 52 通过**（基线 45/49 + 3 个新测试全绿；失败集合与基线完全一致：4 个已立案问题零新增） |
 
@@ -493,7 +493,7 @@ outputs_.FailAll(fatal_status);   // 异常退出兜底
   `EngineCore::Create` 的模型装配路径与 worker_main 逐字一致，由
   model_test（有权重时）覆盖；
 - **stub 保留**：`CreateForTest` 语义不变（同步 kError terminal），
-  server_stack 测试零改动；`engine_core_test` 的
+  serve_app 测试零改动；`engine_core_test` 的
   `CreateReportsPendingIntegration` 更名为 `CreateRejectsMissingModel`
   （Create 已实现，空配置在模型解析处 INVALID_ARGUMENT）；
 - **embedding 诚实化**：真实引擎下 `/v1/embeddings` 提交
@@ -676,55 +676,101 @@ scatter 全程**零 host 往返**——原来每层每步一次的 counts D2H +
 
 ---
 
-### 5.6 Step 5 — StreamDetokenizer + max_pending_tokens 背压
+### 5.6 Step 5 — StreamDetokenizer + max_pending_tokens 背压（已完成 2026-12-11）
 
 **解决**：P1-8。
 
-**新建**：
+**实施结果（2026-12-11，已完成）**：
 
-- `src/server/stream_detokenizer.h/.cc`：增量解码器 ——
-  `Feed(std::vector<TokenId>) → std::string`，内部保留尾部不完整
-  UTF-8 字节，下批补齐；skip_special_tokens=true。
+| 项 | 结果 |
+| --- | --- |
+| 新增 | `src/server/stream_detokenizer.h/.cc` + `tests/server/stream_detokenizer_test.cc`（7 用例：直通 / 3 字节与 4 字节跨批切分 / 前缀先行尾部留存 / delta+flush 拼接完整性 / malformed 直通 / flush 幂等） |
+| 修改 | `completion_service.cc`（session 协程帧持有 `StreamDetokenizer`，终止时 `Flush()` 尾部字节作为最后一个 kTextDelta 发出）、`event_stream.h`（`pending` 原子计数 + 一次性 drain hook）、`scheduler_config.h`（`max_pending_tokens=512`，≤0 关闭）、`command_queue.h`（`ResumeCommand`）、`request.h`/`request_queue.h`/`scheduler.h/.cc`（`paused_` 让位、`Find`/`SetPaused`/`IsPaused`/`HasSchedulableRequests`）、`output_processor.h/.cc`（`PendingTokens`/`ArmDrain`）、`engine_loop.h/.cc`（`ApplyBackpressure`、Resume 处理、all-paused 时阻塞等待） |
+| 构建 | ✅ 零错误 |
+| 测试 | `stream_detokenizer_test` 7/7；`engine_loop_test` 13/13（新增 2 用例：暂停→drain→恢复全链路、cap≤0 关闭路径） |
 
-**修改**：
+具体改动：
 
-- `src/server/completion_service.cc`：pump 中 `DecodeTokens` →
-  `StreamDetokenizer`（session 协程帧持有一个实例）；
-- `include/inferx/core/event_stream.h`：State 增加待处理事件计数
-  （atomic），`EventStream` 暴露只读 pending；
-- engine 侧背压协议：`Request` 加 `paused_` 位；`Scheduler::Schedule`
-  跳过 paused 请求（不释放 KV，纯让位）；OutputProcessor 每步检查
-  pending：`> cap → Pause`、`< cap/2 → Resume`；Resume 经命令队列
-  （消费端 drain 时回调入队）；cap 挂 `SchedulerConfig`（默认如
-  512 tokens）。
+- **`StreamDetokenizer`**：`Feed(std::span<const TokenId>) → std::string`，
+  内部 `pending_` 保留尾部不完整 UTF-8 字节序列（最长 3 个 continuation
+  字节），只发完整前缀；`Flush()` 在流终止时原样放出残留字节；
+  `skip_special_tokens=true`。旧 `DecodeTokens` helper 删除；
+- **背压信号**：`EventStream::State::pending` 按 `PendingWeight` 计数——
+  带 `.tokens` 成员的事件计 token 数、其余计 1；`Push` 加、消费端
+  `await_resume` 减，减后 `< drain_below` 且 armed 时触发一次性
+  drain hook（锁外、消费端线程上执行）；
+- **暂停协议**：`ApplyBackpressure` 在 `PumpTokens` 后检查每请求
+  `PendingTokens > max_pending_tokens_` → `Scheduler::SetPaused` +
+  `ArmDrain(cap/2, hook)`；hook 向命令队列推 `ResumeCommand`（
+  control-class，不受 submit 上限约束）；`DrainCommands` 恢复；
+- **暂停语义**：`Schedule()` 在 running_ 循环中跳过 paused 请求——纯
+  让位（suspension），KV 块与水印保留，恢复后原样续跑；
+- **休眠谓词**：`Run()` 的 `WaitUntilReady` 用
+  `HasSchedulableRequests()`（waiting 非空或 running 有未暂停者）——
+  全暂停时引擎阻塞等 Resume 命令，不空转。
 
-**验证**：
+与计划的偏差（记录在案）：
 
-- 新增 `tests/server/stream_detokenizer_test.cc`：多字节切分用例
-  （中文字符 / emoji 在批边界断开必须拼接完整）；
-- 慢消费者背压单测：Null poster 手动 drain，断言暂停后恢复、
-  KV 不释放。
+- **暂停覆盖 waiting 队列**：`SetPaused`/`FindRequest` 跨
+  running+waiting 查找——paused 请求被 preempt 回 waiting 后仍保持
+  paused 状态直到消费端 drain；
+- `detokenizer_test.cc` 是孤儿文件（未进 CMake、目标是重写前的
+  `IncrementalDetokenizer`）——`stream_detokenizer_test.cc` 为全新文件，
+  旧文件留待后续清理。
 
 ---
 
-### 5.7 Step 6 — Kernel workspace 契约 + CUDA graph 前置
+### 5.7 Step 6 — Kernel workspace 契约 + CUDA graph 前置（已完成 2026-12-11）
 
 **解决**：P2-9（并解锁 graph capture）。
 
-**修改**：
+**实施结果（2026-12-11，已完成）**：
 
-- `src/ops/attention/backends/flash_dense.cc`：
-  - `ws_.plan` 的惰性分配移到 kernel 构造（`CreateKernel` 时
-    EngineLimits 已知，`[3*max_tokens+1]` 可预分配）；
-  - 删除 `mutable host_qo_/host_qo_scratch_`（:154-155）——qo indptr
-    形状从 `BatchDesc`（生命周期 = 步）取，kernel 不再持有可变状态；
-  - `Run` 恢复严格 const/no-alloc —— graph capture 的前置条件；
-- `src/engine/model_runner.cc` `CaptureGraphs`（:261-265，现为
-  Unimplemented）：decode-only 路径真实现——`uniform_query_len` 批形状
-  （字段已预留）、batch-size 阶梯捕获、`RunStep` 增加 replay 分支。
+| 项 | 结果 |
+| --- | --- |
+| 新增 | `tests/unit/engine/model_runner_graph_gpu_test.cc`（capture on/off 逐行 argmax + drift 比对，3 请求 pad 到 bs=4 覆盖 kNullBlockId 路径）；共享夹具 `tests/unit/models/synthetic_qwen3.h`（从 `qwen3_forward_test.cc` 抽出） |
+| 修改 | `flash_dense.cc`（删 `ws_`/`host_qo_*`，Run 严格 const/no-alloc）、`runtime.h/.cc`（组级 `plan_ws_` + `BeginStep` 调 `BeginAttentionStep` + `SupportsUniformDecode`）、`metadata.h`（`StepContext::plan_ws`）、`flash_attention.h/.cc`（`BeginAttentionStep`/`PagedAttention` 签名带 plan workspace）、`model_runner.h/.cc`（`DecodeGraph` 阶梯捕获 + `PickGraph` + `RunStep` replay 分支） |
+| 构建 | ✅ 零错误 |
+| 测试 | `model_runner_graph_gpu_test` 1/1（7 步 × 3 行 logits 一致）；`attention_flash_gpu_test` 6/6、`qwen3_forward_test` 3/3 回归全绿 |
 
-**验证**：`tests/unit/attn/attention_flash_gpu_test.cc` 既有回归；
-graph 开关下同输入输出一致性比对（capture on/off）。
+具体改动：
+
+- **plan workspace 上移 `AttentionRuntime`**（与计划的偏差，记录在案）：
+  plan buffer 不挂 kernel 而挂 runtime——`plan_ws_[g]` 每组一份
+  （`[3*max_tokens+1]`，Create 时预分配），`BeginStep` 每组调一次
+  `ops::BeginAttentionStep`（kv_indptr + last_page_len + 尺寸），
+  kernel 经 `RunArgs::plan_ws`/`StepContext::PlanWs(g)` 取用。
+  kernel 因此完全无状态（`mutable host_qo_` scratch 删除，qo 形状取
+  `BatchDesc`），`Run` 严格 const/no-alloc；
+- **graph 能力声明**：`flash_dense` 的 `graph` 支持级升至
+  `kUniformDecode`（builder 经 `MakeCommonBuilder(kUniformDecode)`）；
+  `SupportsUniformDecode()` 聚合各组 builder 判定；
+- **CaptureGraphs**：ladder = 2 的幂至 `max_num_seqs_`（顶端补
+  `max_num_seqs_` 本身）；`CaptureDecodeGraph(bs)` 构造合成
+  uniform-decode BatchDesc（query_len=1、seq_len=1、
+  block_ids 全 `kNullBlockId` sink 页），`BeginStep` 后在
+  `BeginCapture(kThreadLocal)`/`EndCaptureAndInstantiate` 间录
+  `Forward + ComputeLogits`；每个阶梯持有持久 `token_ids`/`positions`/
+  `sample_rows`（恒等 0..bs-1）/`logits` 张量 + `OwnedGraphExec`；
+- **replay**：`PickGraph` 选最小 ≥ num_reqs 的阶梯（纯 decode 步才进）；
+  `RunStep` replay 分支把 ids/positions/seq_lens 与各组块表 pad 到
+  graph 尺寸（pad 页 = `kNullBlockId`），H2D 刷持久输入张量后
+  `LaunchGraph`，返回 `logits.Slice(0, num_reqs)`；eager 路径原样保留
+  为兜底；
+- **顺手修掉的真实 bug**：`capture_logits_` 的 D2D snapshot 原走
+  `Memory().Copy`（默认流阻塞 `cudaMemcpy`）——`stream_` 是
+  `cudaStreamNonBlocking`，阻塞拷贝不等 stream 上的 `LaunchGraph`，
+  快照读到的是上一步 logits。parity 测试首轮即捕获（graph 值落后
+  eager 一步、位级吻合），改为 `CopyAsync(..., stream_)` 流序化。
+
+与计划的偏差（记录在案）：
+
+- 计划说 plan 预分配放 `CreateKernel`；实施把它放在
+  `AttentionRuntime::plan_ws_`——plan 是组级资源（一组可能多层），
+  且 step-open 语义本来就是"每步每组一次"，runtime 持有后 kernel
+  保持纯无状态；
+- `desc.positions` 字段补充进 `BatchDesc`（replay 分支供 KV 写位置
+  使用），`fill_common` 已能从 seq_lens/query_lens 推导，不强制。
 
 ---
 

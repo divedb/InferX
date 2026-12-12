@@ -58,6 +58,10 @@ StatusOr<SchedulerOutput> Scheduler::Schedule() {
   // preemption); when no victim can help it waits a step.
   for (size_t i = 0; i < running_.size() && budget > 0; ++i) {
     Request& request = running_[i];
+    // Backpressure hold: a paused request yields this step outright —
+    // no reservation, no watermark advance, KV untouched (a suspension,
+    // not a preemption).
+    if (request.IsPaused()) continue;
     const int remaining_tokens = request.NumTokens() - request.NumComputedTokens();
     const int chunk = remaining_tokens > 0
                           ? clip_chunk(request.NumComputedTokens(),
@@ -284,6 +288,36 @@ bool Scheduler::PreemptNewestAfter(size_t keep, std::vector<RequestId>* preempte
   preempted->push_back(victim_id);
   ++stats_.num_preempted;
   return true;
+}
+
+Request* Scheduler::FindRequest(RequestId id) {
+  if (auto it = running_index_.find(id); it != running_index_.end()) {
+    return &running_[it->second];
+  }
+  return waiting_.Find(id);
+}
+
+const Request* Scheduler::FindRequest(RequestId id) const {
+  return const_cast<Scheduler*>(this)->FindRequest(id);
+}
+
+bool Scheduler::SetPaused(RequestId id, bool paused) {
+  Request* request = FindRequest(id);
+  if (request == nullptr || request->IsPaused() == paused) return false;
+  request->SetPaused(paused);
+  return true;
+}
+
+bool Scheduler::IsPaused(RequestId id) const {
+  const Request* request = FindRequest(id);
+  return request != nullptr && request->IsPaused();
+}
+
+bool Scheduler::HasSchedulableRequests() const {
+  for (const Request& request : running_) {
+    if (!request.IsPaused()) return true;
+  }
+  return waiting_.HasUnpaused();
 }
 
 std::optional<Request> Scheduler::PopFinished() {

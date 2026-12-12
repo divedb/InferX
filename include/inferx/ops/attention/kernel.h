@@ -13,6 +13,10 @@
 #include "inferx/ops/attention/types.h"
 #include "inferx/ops/op_context.h"
 
+namespace inferx::ops {
+struct AttentionPlanWorkspace;
+}  // namespace inferx::ops
+
 namespace inferx::attn {
 
 /// Defined in backend.h; kernels only need it as an opaque limit bundle.
@@ -44,6 +48,10 @@ struct RunArgs {
   WorkspaceRef workspace;
   /// Host mirror of the batch (null under graph replay); planners use it.
   const BatchDesc* desc = nullptr;
+  /// The group's runtime-owned planning state (plan buffers + kernel
+  ///        selection). Null for backends that plan nothing. Kernels
+  ///        mutate the pointee — never own or allocate it.
+  ops::AttentionPlanWorkspace* plan_ws = nullptr;
 };
 
 class Kernel {

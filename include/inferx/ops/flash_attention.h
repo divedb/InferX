@@ -44,10 +44,11 @@ Status BeginAttentionStep(OpContext& ctx, const Tensor& kv_indptr, const Tensor&
 ///
 /// Rebuilds the flash-attention plan when the GQA group changes, then
 /// dispatches to the kernel BeginAttentionStep selected for the step.
-/// `host_qo_indptr` mirrors `qo_indptr` for host-side tile planning.
+/// `host_query_lens` mirrors `qo_indptr`'s per-sequence query lengths
+/// for host-side tile planning (the BatchDesc's query_lens span).
 Status PagedAttention(OpContext& ctx, const Tensor& q, const Tensor& qo_indptr,
                       const Tensor& kv_indptr, const Tensor& kv_indices,
-                      const Tensor& last_page_len, absl::Span<const int32_t> host_qo_indptr,
+                      const Tensor& last_page_len, absl::Span<const int32_t> host_query_lens,
                       int num_seqs, const Tensor& key_cache, const Tensor& value_cache,
                       int64_t block_size, const AttentionParams& params,
                       AttentionPlanWorkspace& ws, Tensor& attn_out);

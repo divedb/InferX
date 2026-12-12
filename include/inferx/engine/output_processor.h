@@ -2,6 +2,8 @@
 #define INFERX_ENGINE_OUTPUT_PROCESSOR_H_
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 
 #include "absl/container/flat_hash_map.h"
 #include "inferx/core/status.h"
@@ -35,6 +37,18 @@ class OutputProcessor {
   ///        UpdateFromOutput): every sample with tokens becomes one
   ///        non-terminal StreamEvent.
   void PumpTokens(const ModelRunnerOutput& result);
+
+  /// \brief Undelivered generated tokens on the request's stream — the
+  ///        backpressure signal (docs/design_review.md §5.6). -1 when
+  ///        the request is not registered.
+  std::int64_t PendingTokens(RequestId id) const;
+
+  /// \brief Arms the request's one-shot drain hook: the consumer's pop
+  ///        that leaves fewer than `threshold` pending tokens runs
+  ///        `hook` once, on the consumer's thread (the resume path —
+  ///        the hook enqueues a ResumeCommand). Re-arm per pause.
+  void ArmDrain(RequestId id, std::int64_t threshold,
+                std::function<void()> hook);
 
   /// \brief Delivers the terminal for a finished request and forgets
   ///        it. Exactly one terminal per registered request.

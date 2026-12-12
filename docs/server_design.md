@@ -430,7 +430,7 @@ Where coroutines are used — and where they are not:
 ## 9. Graceful Shutdown
 
 Triggered by SIGTERM/SIGINT (installed by `Run()`), the engine failure
-hook (`SetFailureHook` → `ServerStack::RequestShutdown()`, wired since
+hook (`SetFailureHook` → `ServeApp::RequestShutdown()`, wired since
 Step 4 — the engine thread fires it once the integration lands), or an
 admin endpoint.
 
@@ -441,26 +441,26 @@ Phase 2: Drain    — in-flight coroutines run to completion; the server
                     polls inflight every 20 ms (drain_timeout cap).
 Phase 3: Quit     — server_.stop() closes remaining connections and
                     joins the IO pool; Run() returns.
-Phase 4: Engine   — ServerStack::Run, after the frontend drain:
+Phase 4: Engine   — ServeApp::Run, after the frontend drain:
                     engine->RequestStop(); WaitStopped();
                     components unwind in reverse construction order.
 ```
 
 ---
 
-## 10. Composition Root (`ServerStack`, `RunServe`)
+## 10. Composition Root (`ServeApp`, `RunServe`)
 
 `RunServe` is a thin wrapper; the assembly lives in
-`server_stack.{h,cc}` (Step 4):
+`serve_app.{h,cc}` (Step 4):
 
 ```cpp
 Status RunServe(const ServeConfig& config) {
-  INFERX_ASSIGN_OR_RETURN(auto stack, server::ServerStack::Create(config));
-  return stack->Run();
+  INFERX_ASSIGN_OR_RETURN(auto app, server::ServeApp::Create(config));
+  return app->Run();
 }
 ```
 
-`ServerStack::Create` validates the config, builds the tokenizer pool,
+`ServeApp::Create` validates the config, builds the tokenizer pool,
 the engine (until the integration lands: none — completion routes stay
 unregistered), and hands everything to `BuildRoutes` + `HttpServer`.
 `Impl` members are declared in construction order so destruction runs
@@ -479,18 +479,18 @@ if (engine_) {
 `Run()` blocks in the frontend through the drain, then stops the engine
 (`RequestStop` → `WaitStopped`) before the components unwind. The
 public header is pimpl-clean. `CreateForTest(config, tokenizers,
-engine)` assembles a stack over injected components — the
-`server_stack_test` assembly tests drive the failure hook and teardown
+engine)` assembles an app over injected components — the
+`serve_app_test` assembly tests drive the failure hook and teardown
 that way.
 
 ## 11. Directory Structure / Dependency Direction
 
 ```
 src/server/
-  serve.cc                       // RunServe: thin wrapper over ServerStack.
+  serve.cc                       // RunServe: thin wrapper over ServeApp.
   serving_types.h                // result types, TaskPoster, VocabInfo.
   server_state.h / .cc           // inflight/drain serving state (+ Guard).
-  server_stack.h / .cc           // assembly root: build, wire, run, teardown.
+  serve_app.h / .cc           // assembly root: build, wire, run, teardown.
   tokenizer_pool.h / .cc         // encode pool + EncodeAwaitable + decode.
   request_stream.h               // StreamEvent + RequestStream +
                                   //   RequestStreamProducer.
@@ -552,14 +552,14 @@ dependency-direction rules) is final.
 | A | `HttpServer` takes `(ServerConfig, Router, ServerState&)` by constructor injection — single-phase init, no separate Mount step. |
 | B | Endpoint handlers are `HttpHandler` subclasses (`XxxHttpHandler`) keeping coro_http native types; no HttpContext abstraction (framework confinement via directory layout + pimpl instead). |
 | C/E | The serving boundary gets an `InferenceService` interface plus an immutable `GenerateRequest` value type; `inferx::Request` stays engine-internal (scheduler state machine, never seen by the server). |
-| D | The composition root is `ServerStack` (`src/server/server_stack.{h,cc}`): `Create(ServeConfig) → StatusOr<unique_ptr<ServerStack>>`, `Run()`, `RequestShutdown()`. |
+| D | The composition root is `ServeApp` (`src/server/serve_app.{h,cc}`): `Create(ServeConfig) → StatusOr<unique_ptr<ServeApp>>`, `Run()`, `RequestShutdown()`. |
 | F | With no engine configured, completion/embedding routes are not registered (404). The interim 503 disappears in Step 3. |
 
 ### 12.2 Responsibilities
 
 | Component | Owns | Never sees |
 |---|---|---|
-| `ServerStack` | component creation (StatusOr factories), wiring, engine-failure → frontend-drain hook, reverse-order teardown | endpoint logic |
+| `ServeApp` | component creation (StatusOr factories), wiring, engine-failure → frontend-drain hook, reverse-order teardown | endpoint logic |
 | `HttpServer` | transport: listen, IO threads, limits, keepalive, signals, `Run`/`Shutdown`, route registration, drain orchestration via `ServerState` | route content, business logic |
 | `Router` | route table + handler registry (owns `unique_ptr<HttpHandler>`); per-route auth flag | handler construction arguments |
 | `XxxHttpHandler` | one endpoint: protocol adapter (parse, start session, render events); SSE write-back | sessions, admission, engine types |
@@ -641,11 +641,11 @@ class CompletionService {
 };
 // EmbeddingService: the same shape for one-shot embedding sessions.
 
-// src/server/server_stack.h (landed, Step 4; also CreateForTest over
+// src/server/serve_app.h (landed, Step 4; also CreateForTest over
 // injected components for the assembly tests)
-class ServerStack {
+class ServeApp {
  public:
-  static StatusOr<std::unique_ptr<ServerStack>> Create(const ServeConfig&);
+  static StatusOr<std::unique_ptr<ServeApp>> Create(const ServeConfig&);
   Status Run();                        // build → wire → serve → teardown
   void RequestShutdown();
 };
@@ -694,7 +694,7 @@ ModelRunner stay oblivious to the serving stack.
   abstraction crossing layers).
 - The composition root's .cc files may include `http/` headers — they
   consume the frontend but never re-export framework types
-  (`ServerStack`'s own header stays pimpl-clean).
+  (`ServeApp`'s own header stays pimpl-clean).
 - The engine never links the serving stack (`inferx_assert_not_linked`);
   the engine instead owns its client API (`include/inferx/engine`:
   InferenceService, RequestStream, EngineCore), which the serving stack
@@ -748,7 +748,7 @@ is unchanged unless stated, and this document is updated with it.
   head lacked `format_type::chunked`, so coro_http wrote the default
   "200 OK" body with a Content-Length and clients discarded the chunked
   frames (streaming never worked end-to-end before).
-- [x] **Step 4** — `ServerStack` landed (`server_stack.{h,cc}`):
+- [x] **Step 4** — `ServeApp` landed (`serve_app.{h,cc}`):
   `Create(ServeConfig)` (validate → build → wire) with a
   `CreateForTest` seam over injected components; the engine failure
   hook (`SetFailureHook` → `RequestShutdown`) is wired for real;
@@ -756,7 +756,7 @@ is unchanged unless stated, and this document is updated with it.
   (`RequestStop`/`WaitStopped`); members are declared in construction
   order for reverse teardown; `RunServe` is a two-line wrapper.
   `engine_core.h` gained a `FireFailureHookForTest` seam; the new
-  `server_stack_test` covers the no-engine 404s, the stub engine's 500
+  `serve_app_test` covers the no-engine 404s, the stub engine's 500
   path, and the failure hook draining the frontend (Run returns OK).
 - [x] **Step 4.5 — boundary relocation** — the engine-facing boundary
   moved from `src/server/` to the engine layer: `request_stream.h`,
@@ -766,7 +766,7 @@ is unchanged unless stated, and this document is updated with it.
   `include/inferx/core/task_poster.h` (shared by the engine services
   and the tokenizer pool, owned by neither layer). Namespaces changed
   `inferx::server::` → `inferx::` for the moved types; `src/server/` is
-  now purely serving (http, tokenizer pool, state, stack, serving
+  now purely serving (http, tokenizer pool, state, app, serving
   types). The engine library gained `absl::synchronization`; the
   not-linked assertion still holds. Zero behavior change.
 

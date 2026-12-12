@@ -10,6 +10,10 @@
 #include "inferx/ops/attention/types.h"
 #include "inferx/ops/op_context.h"
 
+namespace inferx::ops {
+struct AttentionPlanWorkspace;
+}  // namespace inferx::ops
+
 namespace inferx::attn {
 
 /// The planner's group count is small; a fixed maximum keeps StepContext
@@ -103,10 +107,20 @@ struct StepContext {
   std::array<GroupMeta, kMaxCacheGroups> groups{};
   std::uint16_t num_groups = 0;
   WorkspaceRef workspace{};
+  /// Per-group kernel-selection/planning state, owned by the runtime:
+  /// kernels mutate it through the step but hold none of it (the
+  /// kernel-workspace contract, docs/design_review.md §5.7 — a kernel
+  /// with no mutable state of its own can run under graph capture).
+  std::array<ops::AttentionPlanWorkspace*, kMaxCacheGroups> plan_ws{};
 
   [[nodiscard]] const GroupMeta& Group(std::uint16_t g) const noexcept { return groups[g]; }
   [[nodiscard]] ops::OpContext& Ctx() const noexcept { return *ctx; }
   [[nodiscard]] const WorkspaceRef& Workspace() const noexcept { return workspace; }
+  /// \brief The group's planning workspace; null for groups whose
+  ///        backend plans nothing (reference kernels, CPU).
+  [[nodiscard]] ops::AttentionPlanWorkspace* PlanWs(std::uint16_t g) const noexcept {
+    return plan_ws[g];
+  }
 };
 
 }  // namespace inferx::attn

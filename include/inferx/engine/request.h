@@ -245,6 +245,21 @@ class Request {
   /// \return The stop reason.
   const StopReason& GetStopReason() const noexcept { return stop_reason_; }
 
+  /// \brief Output-backpressure hold (docs/design_review.md §5.6):
+  ///        the OutputProcessor sets it when the request's stream
+  ///        backlog exceeds max_pending_tokens. Schedule() yields a
+  ///        paused request — KV blocks and the computed-token watermark
+  ///        stay put (a suspension, not a preemption) — and the bit
+  ///        survives preemption/re-admission until the consumer drains.
+  ///
+  /// \return True while scheduling is held off for backpressure.
+  bool IsPaused() const noexcept { return paused_; }
+
+  /// \brief Sets the backpressure hold; scheduler/OutputProcessor only.
+  ///
+  /// \param paused The new hold state.
+  void SetPaused(bool paused) noexcept { paused_ = paused; }
+
  private:
   // The four members below are logically immutable after construction; they
   // are deliberately not const so the defaulted move assignment stays
@@ -269,6 +284,7 @@ class Request {
   FinishReason finish_reason_ = FinishReason::kStopped;
   StopReason stop_reason_;
   int num_preemptions_ = 0;
+  bool paused_ = false;  ///< Backpressure hold; scheduler-thread only.
 
   // KV / prefix-cache progress.
   int num_computed_tokens_ = 0;

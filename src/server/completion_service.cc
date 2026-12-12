@@ -2,32 +2,17 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "inferx/core/logging.h"
 #include "inferx/engine/request_stream.h"
+#include "server/stream_detokenizer.h"
 
 namespace inferx::server {
 
 namespace {
-
-/// \brief Decodes a token batch with the calling thread's decode
-///        tokenizer (skip_special_tokens = true). Returns "" on
-///        tokenizer failure (logged).
-///
-/// TODO(engine): incremental StreamDetokenizer — until it lands,
-/// per-batch decode may split multi-byte UTF-8 across deltas.
-std::string DecodeTokens(TokenizerPool* tokenizers,
-                         const std::vector<TokenId>& tokens) {
-  auto tokenizer = tokenizers->DecodeTokenizerForCurrentThread();
-  if (!tokenizer.ok()) {
-    INFERX_LOG(ERROR) << "decode tokenizer unavailable: "
-                      << tokenizer.status();
-    return {};
-  }
-  return (*tokenizer)->Decode(tokens, /*skip_special_tokens=*/true);
-}
 
 /// Consumer cancellation state, shared between the early abort hook
 /// (installed before the session spawns) and the session coroutine
@@ -128,10 +113,31 @@ async_simple::coro::Lazy<void> RunSession(
   started.created = created;
   producer.Push(std::move(started));
 
-  // 6. Pump: token batches → detokenized deltas; terminal → usage.
+  // 6. Pump: token batches → incrementally detokenized deltas; terminal
+  //    → usage. The session's StreamDetokenizer lives in this frame and
+  //    holds split UTF-8 tails across batches (docs/design_review.md
+  //    §5.6).
   std::uint32_t completion_tokens = 0;
+  std::optional<StreamDetokenizer> detok;
+  if (auto tokenizer = deps.tokenizers->DecodeTokenizerForCurrentThread();
+      tokenizer.ok()) {
+    detok.emplace(std::move(*tokenizer));
+  } else {
+    INFERX_LOG(ERROR) << "decode tokenizer unavailable: "
+                      << tokenizer.status();
+  }
   while (auto engine_event = co_await engine->Next()) {
     if (engine_event->terminal) {
+      if (detok) {
+        // A max_tokens cut may leave a mid-character tail: emit the
+        // decoded bytes rather than dropping them.
+        if (std::string tail = detok->Flush(); !tail.empty()) {
+          CompletionEvent tail_delta;
+          tail_delta.kind = CompletionEvent::Kind::kTextDelta;
+          tail_delta.text_delta = std::move(tail);
+          producer.Push(std::move(tail_delta));
+        }
+      }
       CompletionEvent done;
       done.kind = CompletionEvent::Kind::kTerminal;
       done.request_id = id;
@@ -151,7 +157,7 @@ async_simple::coro::Lazy<void> RunSession(
         static_cast<std::uint32_t>(engine_event->tokens.size());
     CompletionEvent delta;
     delta.kind = CompletionEvent::Kind::kTextDelta;
-    delta.text_delta = DecodeTokens(deps.tokenizers, engine_event->tokens);
+    delta.text_delta = detok ? detok->Feed(engine_event->tokens) : "";
     producer.Push(std::move(delta));
   }
   // The admission slot releases when this frame unwinds.

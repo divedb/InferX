@@ -21,6 +21,18 @@ void OutputProcessor::PumpTokens(const ModelRunnerOutput& result) {
   }
 }
 
+std::int64_t OutputProcessor::PendingTokens(RequestId id) const {
+  auto it = producers_.find(id);
+  return it == producers_.end() ? -1 : it->second.pending();
+}
+
+void OutputProcessor::ArmDrain(RequestId id, std::int64_t threshold,
+                               std::function<void()> hook) {
+  auto it = producers_.find(id);
+  if (it == producers_.end()) return;
+  it->second.ArmDrain(threshold, std::move(hook));
+}
+
 void OutputProcessor::Finish(const Request& request, Status error) {
   auto it = producers_.find(request.GetRequestId());
   if (it == producers_.end()) return;

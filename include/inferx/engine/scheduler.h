@@ -98,6 +98,19 @@ class Scheduler {
   /// \return       OK, or an error status.
   Status UpdateFromOutput(const SchedulerOutput& output, const ModelRunnerOutput& result);
 
+  /// \brief Sets the backpressure hold on a request, wherever it sits
+  ///        (docs/design_review.md §5.6). A paused request keeps its KV
+  ///        blocks and watermark — Schedule() simply yields it; a
+  ///        preempted one stays paused through re-admission until the
+  ///        consumer drains.
+  ///
+  /// \return True when the request exists and the hold changed.
+  bool SetPaused(RequestId id, bool paused);
+
+  /// \brief True while the request's scheduling is held by
+  ///        backpressure.
+  bool IsPaused(RequestId id) const;
+
   /// \brief Removes a finished request, transferring its output tokens.
   ///
   /// \return The finished request, or nullopt when none is waiting.
@@ -111,6 +124,13 @@ class Scheduler {
 
   /// \brief True while the scheduler holds waiting or running requests.
   bool HasRequests() const { return !waiting_.empty() || !running_.empty(); }
+
+  /// \brief True when some request can actually step — the engine's
+  ///        sleep predicate. Backpressure-paused requests are held off
+  ///        by design, so an all-paused engine blocks on the command
+  ///        queue (the consumer's drain enqueues the resume) instead
+  ///        of waking into an empty-plan spin.
+  bool HasSchedulableRequests() const;
 
   /// \brief Returns the current counter snapshot.
   SchedulerStats Stats() const;
@@ -138,6 +158,12 @@ class Scheduler {
   /// \param preempted Output ids of this step's victims, appended here.
   /// \return          True when a victim was preempted.
   bool PreemptNewestAfter(size_t keep, std::vector<RequestId>* preempted);
+
+  /// \brief Finds the request by id, running or waiting (backpressure
+  ///        spans both — a paused request can be preempted into the
+  ///        waiting queue).
+  Request* FindRequest(RequestId id);
+  const Request* FindRequest(RequestId id) const;
 
   /// Finished requests awaiting pickup, oldest first.
   std::deque<Request> finished_;

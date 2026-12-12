@@ -129,7 +129,7 @@ Status BeginAttentionStep(OpContext& ctx, const Tensor& kv_indptr,
 
 Status PagedAttention(OpContext& ctx, const Tensor& q, const Tensor& qo_indptr,
                       const Tensor& kv_indptr, const Tensor& kv_indices,
-                      const Tensor& last_page_len, absl::Span<const int32_t> host_qo_indptr,
+                      const Tensor& last_page_len, absl::Span<const int32_t> host_query_lens,
                       int num_seqs, const Tensor& key_cache, const Tensor& value_cache,
                       int64_t block_size, const AttentionParams& params,
                       AttentionPlanWorkspace& ws, Tensor& attn_out) {
@@ -146,7 +146,7 @@ Status PagedAttention(OpContext& ctx, const Tensor& q, const Tensor& qo_indptr,
   if (ws.planned_group != group) {
     ws.attention_tiles = 0;
     for (int seq = 0; seq < num_seqs; ++seq) {
-      const int length = host_qo_indptr[seq + 1] - host_qo_indptr[seq];
+      const int length = host_query_lens[seq];
       ws.attention_tiles += (group * length + ws.prefill_tile_rows - 1) / ws.prefill_tile_rows;
     }
     INFERX_RETURN_IF_ERROR(PrepareFlashAttention(ctx, qo_indptr, *ws.plan, group,

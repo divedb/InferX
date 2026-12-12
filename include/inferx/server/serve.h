@@ -47,8 +47,8 @@ struct ServeConfig {
 
 /// \brief Runs the OpenAI-compatible HTTP server until shutdown.
 ///
-/// A thin wrapper over `ServerStack::Create` + `ServerStack::Run`
-/// (docs/server_design.md §10): the stack validates the configuration,
+/// A thin wrapper over `ServeApp::Create` + `ServeApp::Run`
+/// (docs/server_design.md §10): the app validates the configuration,
 /// builds the components in construction order — tokenizer pool, engine
 /// core, endpoint handlers with the route table, HTTP frontend — wires
 /// the engine failure hook to the frontend drain, serves until a

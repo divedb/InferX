@@ -31,10 +31,19 @@ struct CancelCommand {
   RequestId id = 0;
 };
 
+/// \brief Resumes a backpressure-paused request: the consumer drained
+///        its stream below the resume threshold and the drain hook
+///        forwarded here (docs/design_review.md §5.6). Control-class —
+///        passes the submit limit like Cancel.
+struct ResumeCommand {
+  RequestId id = 0;
+};
+
 /// \brief Stops the engine loop (RequestStop / teardown).
 struct StopCommand {};
 
-using EngineCommand = std::variant<SubmitCommand, CancelCommand, StopCommand>;
+using EngineCommand =
+    std::variant<SubmitCommand, CancelCommand, ResumeCommand, StopCommand>;
 
 /// \brief The engine's MPSC command queue: HTTP threads push, the
 ///        engine thread drains (docs/design_review.md §4.2).
@@ -51,8 +60,9 @@ using EngineCommand = std::variant<SubmitCommand, CancelCommand, StopCommand>;
 class EngineCommandQueue {
  public:
   /// \param limit Maximum queued Submit commands. Control commands
-  ///              (Cancel/Stop) always pass — cancellation and shutdown
-  ///              must not be lockable out by a submit burst.
+  ///              (Cancel/Resume/Stop) always pass — cancellation,
+  ///              resume and shutdown must not be lockable out by a
+  ///              submit burst.
   explicit EngineCommandQueue(std::size_t limit) : limit_(limit) {}
 
   /// \brief Enqueues a command. Any thread.

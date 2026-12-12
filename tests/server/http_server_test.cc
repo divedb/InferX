@@ -215,8 +215,11 @@ TEST_F(HttpServerTest, TextCompletionStreamingEndToEnd) {
       Post("/v1/completions", R"({"prompt":"ab","stream":true})");
   ASSERT_FALSE(result.net_err);
   ASSERT_EQ(result.status, 200) << result.body;
-  // One delta frame with the decoded batch, the finish frame, [DONE].
-  EXPECT_NE(result.body.find("data: ab\n\n"), std::string::npos)
+  // One delta frame carrying the decoded batch as an OpenAI chunk JSON,
+  // the finish frame, [DONE].
+  EXPECT_NE(result.body.find(
+                R"(data: {"choices":[{"finish_reason":null,"index":0,"text":"ab")"),
+            std::string::npos)
       << result.body;
   EXPECT_NE(result.body.find(R"("finish_reason":"stop")"), std::string::npos)
       << result.body;

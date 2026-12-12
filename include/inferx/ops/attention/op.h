@@ -25,7 +25,9 @@ class AttentionOp {
   [[nodiscard]] Status Forward(const StepContext& step, const Inputs& in,
                                TensorView out) const noexcept {
     const GroupMeta& meta = step.Group(group_);
-    const RunArgs args{meta, cache_, step.Ctx(), in, out, step.Workspace(), step.desc};
+    const RunArgs args{meta,   cache_, step.Ctx(),      in,
+                       out,    step.Workspace(),        step.desc,
+                       step.PlanWs(group_)};
     if (write_kv_ != nullptr && in.k.Defined()) {
       if (Status s = write_kv_(args); !s.ok()) return s;  // Layout-aware, no virtual.
     }

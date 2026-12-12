@@ -195,8 +195,26 @@ async_simple::coro::Lazy<void> CompletionHttpHandler<Rpc>::Handle(
           text.append(event->text_delta);
           break;
         }
+        // Every SSE payload is a chunk JSON (OpenAI shape) — a raw text
+        // frame would break any standards-compliant client's parser.
+        std::string payload;
+        if constexpr (kIsChat) {
+          openai::ChatChunk chunk;
+          chunk.id = meta.id;
+          chunk.model = meta.model;
+          chunk.created = meta.created;
+          chunk.delta_content = event->text_delta;
+          payload = openai::ToJson(chunk);
+        } else {
+          openai::CompletionChunk chunk;
+          chunk.id = meta.id;
+          chunk.model = meta.model;
+          chunk.created = meta.created;
+          chunk.delta_text = event->text_delta;
+          payload = openai::ToJson(chunk);
+        }
         if (!co_await request.get_conn()->write_chunked(
-                SseFrame(event->text_delta))) {
+                SseFrame(std::move(payload)))) {
           stream.Cancel();  // Dead connection: stop generating.
           dead = true;
         }

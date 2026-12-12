@@ -1,7 +1,9 @@
 #ifndef INFERX_CORE_EVENT_STREAM_H_
 #define INFERX_CORE_EVENT_STREAM_H_
 
+#include <atomic>
 #include <coroutine>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -32,6 +34,17 @@ bool IsTerminalEvent(const Event& event) {
   }
 }
 
+/// \brief An event's contribution to the pending backlog: events that
+///        carry a token batch count their tokens (the engine's
+///        max_pending_tokens signal); everything else counts one.
+template <typename Event>
+std::int64_t PendingWeight(const Event& event) {
+  if constexpr (requires { event.tokens; }) {
+    return static_cast<std::int64_t>(event.tokens.size());
+  }
+  return 1;
+}
+
 }  // namespace detail
 
 template <typename Event>
@@ -46,9 +59,12 @@ class EventStreamProducer;
 /// core's CompletionStream (text deltas) are both EventStreams — only
 /// the event type differs (docs/server_design.md §4, §5.5).
 ///
-/// Threading: all methods are thread-safe. Backpressure: events queue
-/// without bound; producers enforce caps (the engine's
-/// max_pending_tokens, when it lands).
+/// Threading: all methods are thread-safe. Backpressure: the queue
+/// itself stays unbounded, but it counts undelivered event weight
+/// (`pending`, in tokens where events carry token batches) — the
+/// producer pauses generation when the backlog exceeds its cap and a
+/// consumer drain below the resume threshold fires the drain hook
+/// (docs/design_review.md §5.6).
 template <typename Event>
 class EventStream {
  public:
@@ -60,6 +76,14 @@ class EventStream {
 
   /// \brief Terminal delivered and consumed.
   bool finished() const;
+
+  /// \brief The undelivered backlog in event units — tokens where the
+  ///        event type carries a token batch (producer-side pause
+  ///        signal). Read-only, any thread.
+  std::int64_t pending() const {
+    return state_ == nullptr ? 0
+                             : state_->pending.load(std::memory_order_relaxed);
+  }
 
   /// \brief Requests abort (idempotent, any thread): triggers the
   ///        producer-installed abort hook.
@@ -89,6 +113,17 @@ class EventStream {
     std::coroutine_handle<> waiter ABSL_GUARDED_BY(mu);
     /// Installed by the producer; forwards cancellation.
     std::function<void()> abort_hook ABSL_GUARDED_BY(mu);
+    /// Undelivered event weight (PendingWeight units): Push adds, the
+    ///        consumer's await_resume subtracts. Atomic because the
+    ///        producer reads it off the consumer's lock cadence.
+    std::atomic<std::int64_t> pending{0};
+    /// The one-shot resume trigger: while armed, the pop that leaves
+    ///        fewer than `drain_below` pending units runs `drain_hook`
+    ///        once, on the consumer's thread (the engine's resume path —
+    ///        the hook enqueues a ResumeCommand).
+    std::function<void()> drain_hook ABSL_GUARDED_BY(mu);
+    std::int64_t drain_below ABSL_GUARDED_BY(mu) = 0;
+    bool drain_armed ABSL_GUARDED_BY(mu) = false;
     TaskPoster poster;
   };
 
@@ -129,6 +164,21 @@ class EventStreamProducer {
   ///        path). Replacing an earlier hook is allowed.
   void SetAbortHook(std::function<void()> hook);
 
+  /// \brief The undelivered backlog in event units (tokens where the
+  ///        event carries a token batch). Any thread.
+  std::int64_t pending() const {
+    return state_->pending.load(std::memory_order_relaxed);
+  }
+
+  /// \brief Arms the drain hook: the next pop that leaves fewer than
+  ///        `threshold` pending units runs `hook` once, on the
+  ///        consumer's thread. Firing disarms; re-arm per pause.
+  void ArmDrain(std::int64_t threshold, std::function<void()> hook);
+
+  /// \brief Cancels an armed drain hook (resumed by another path, or
+  ///        the request went terminal).
+  void DisarmDrain();
+
  private:
   std::shared_ptr<typename EventStream<Event>::State> state_;
 };
@@ -167,13 +217,28 @@ class EventStream<Event>::NextAwaiter {
   }
 
   std::optional<Event> await_resume() {
-    absl::MutexLock lock(state_->mu);
-    if (state_->events.empty()) {
-      return std::nullopt;  // Terminal already consumed.
+    std::function<void()> drain;
+    std::optional<Event> event;
+    {
+      absl::MutexLock lock(state_->mu);
+      if (state_->events.empty()) {
+        return std::nullopt;  // Terminal already consumed.
+      }
+      Event front = std::move(state_->events.front());
+      state_->events.pop_front();
+      const std::int64_t weight = detail::PendingWeight(front);
+      if (detail::IsTerminalEvent(front)) state_->ended = true;
+      const std::int64_t remaining =
+          state_->pending.fetch_sub(weight, std::memory_order_relaxed) - weight;
+      if (state_->drain_armed && remaining < state_->drain_below) {
+        state_->drain_armed = false;
+        drain = std::move(state_->drain_hook);
+      }
+      event = std::move(front);
     }
-    Event event = std::move(state_->events.front());
-    state_->events.pop_front();
-    if (detail::IsTerminalEvent(event)) state_->ended = true;
+    // After the lock: the hook enqueues a command; it must not run
+    // under the consumer's mutex.
+    if (drain) drain();
     return event;
   }
 
@@ -225,17 +290,35 @@ inline EventStream<Event> EventStreamProducer<Event>::MakeStream() const {
 
 template <typename Event>
 inline void EventStreamProducer<Event>::Push(Event event) {
+  const std::int64_t weight = detail::PendingWeight(event);
   std::coroutine_handle<> to_resume;
   {
     absl::MutexLock lock(state_->mu);
     if (state_->terminated) return;
     state_->terminated = detail::IsTerminalEvent(event);
     state_->events.push_back(std::move(event));
+    state_->pending.fetch_add(weight, std::memory_order_relaxed);
     to_resume = std::exchange(state_->waiter, std::coroutine_handle<>{});
   }
   if (to_resume) {
     state_->poster.post([to_resume] { to_resume.resume(); });
   }
+}
+
+template <typename Event>
+inline void EventStreamProducer<Event>::ArmDrain(std::int64_t threshold,
+                                                 std::function<void()> hook) {
+  absl::MutexLock lock(state_->mu);
+  state_->drain_below = threshold;
+  state_->drain_hook = std::move(hook);
+  state_->drain_armed = true;
+}
+
+template <typename Event>
+inline void EventStreamProducer<Event>::DisarmDrain() {
+  absl::MutexLock lock(state_->mu);
+  state_->drain_armed = false;
+  state_->drain_hook = nullptr;
 }
 
 template <typename Event>

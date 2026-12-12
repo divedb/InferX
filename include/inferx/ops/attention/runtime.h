@@ -12,6 +12,7 @@
 #include "inferx/ops/attention/op.h"
 #include "inferx/ops/attention/registry.h"
 #include "inferx/ops/attention/spec.h"
+#include "inferx/ops/flash_attention.h"
 #include "inferx/ops/op_context.h"
 
 namespace inferx::attn {
@@ -73,6 +74,11 @@ class AttentionRuntime {
   [[nodiscard]] StatusOr<StepContext> BeginStep(const BatchDesc& desc,
                                                 ops::OpContext& ctx);
 
+  /// \brief True when every cache group's metadata builder supports
+  ///        uniform-decode graph capture — the runner's gate for
+  ///        CaptureGraphs (docs/design_review.md §5.7).
+  [[nodiscard]] bool SupportsUniformDecode() const noexcept;
+
  private:
   AttentionRuntime() = default;
 
@@ -95,6 +101,10 @@ class AttentionRuntime {
 
   std::vector<std::unique_ptr<MetadataBuilder>> builders_;
   std::vector<DeviceMetaBuffers> group_buffers_;
+  /// Per-group plan/selection state for kernels that plan
+  /// (docs/design_review.md §5.7): sized at Create, reset per step in
+  /// BeginStep, borrowed by kernels through StepContext::plan_ws.
+  std::vector<ops::AttentionPlanWorkspace> plan_ws_;
   std::uint16_t num_groups_ = 0;
 };
 

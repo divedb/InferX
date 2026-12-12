@@ -1,8 +1,15 @@
-# Serving-stack tests (docs/server_design.md). The remaining legacy
+# Serving tests (docs/server_design.md). The remaining legacy
 # tests (openai_protocol, detokenizer, request_session, sse_sink) still
 # target deleted pre-rewrite classes; they will be rewritten with their
 # replacements (StreamDetokenizer, SseWriter, engine integration).
 include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
+
+inferx_add_test(
+  NAME stream_detokenizer_test
+  SRCS stream_detokenizer_test.cc
+  DEPS inferx::server
+  LABELS unit
+)
 
 inferx_add_test(
   NAME tokenizer_pool_test
@@ -33,11 +40,11 @@ inferx_add_test(
   LABELS unit
 )
 
-# Assembly-level over ServerStack: construction order, failure-hook
+# Assembly-level over ServeApp: construction order, failure-hook
 # wiring, graceful teardown (localhost sockets).
 inferx_add_test(
-  NAME server_stack_test
-  SRCS server_stack_test.cc
+  NAME serve_app_test
+  SRCS serve_app_test.cc
   DEPS inferx::server inferx::yalantinglibs
   LABELS unit
 )

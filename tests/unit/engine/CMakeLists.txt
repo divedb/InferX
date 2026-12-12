@@ -1,5 +1,6 @@
-# rank_executor_test includes the private src/engine header.
-include_directories(${PROJECT_SOURCE_DIR}/src)
+# rank_executor_test includes the private src/engine header;
+# model_runner_graph_gpu_test shares the models test fixture header.
+include_directories(${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests/unit/models)
 
 inferx_add_test(
   NAME request_test
@@ -74,4 +75,14 @@ inferx_add_test(
   SRCS worker_test.cc
   DEPS inferx::engine
   LABELS unit
+)
+
+# Decode-graph parity: captured uniform-decode replay vs eager logits
+# over the synthetic Qwen3 checkpoint (docs/design_review.md §5.7).
+inferx_add_test(
+  NAME model_runner_graph_gpu_test
+  SRCS model_runner_graph_gpu_test.cc
+  DEPS inferx::engine
+  LABELS unit
+  GPU
 )

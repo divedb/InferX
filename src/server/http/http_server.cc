@@ -98,7 +98,7 @@ class HttpServer::Impl {
         state_(state),
         server_(config_.io_threads, config_.api.port, config_.api.host) {
     // The configuration is validated by the CLI/config layer (and
-    // ServerStack::Create) before construction; this assert is the
+    // ServeApp::Create) before construction; this assert is the
     // checked-build invariant, not a validation path. Constructors
     // cannot return a Status.
     assert(config_.Validate().ok());

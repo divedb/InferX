@@ -1,4 +1,4 @@
-#include "server/server_stack.h"
+#include "server/serve_app.h"
 
 #include <memory>
 #include <utility>
@@ -12,7 +12,7 @@
 
 namespace inferx::server {
 
-class ServerStack::Impl {
+class ServeApp::Impl {
  public:
   Impl(const ServeConfig& config, std::unique_ptr<TokenizerPool> tokenizers,
        std::unique_ptr<EngineCore> engine);
@@ -31,7 +31,7 @@ class ServerStack::Impl {
   std::unique_ptr<http::HttpServer> http_server_;
 };
 
-ServerStack::Impl::Impl(const ServeConfig& config,
+ServeApp::Impl::Impl(const ServeConfig& config,
                         std::unique_ptr<TokenizerPool> tokenizers,
                         std::unique_ptr<EngineCore> engine)
     : config_(config),
@@ -63,7 +63,7 @@ ServerStack::Impl::Impl(const ServeConfig& config,
   }
 }
 
-Status ServerStack::Impl::Run() {
+Status ServeApp::Impl::Run() {
   INFERX_RETURN_IF_ERROR(http_server_->Run());
   // Frontend drained: stop the engine loop and join its thread before
   // the components unwind in reverse construction order (§9 Phase 4).
@@ -74,11 +74,11 @@ Status ServerStack::Impl::Run() {
   return OkStatus();
 }
 
-void ServerStack::Impl::RequestShutdown() {
+void ServeApp::Impl::RequestShutdown() {
   http_server_->Shutdown();
 }
 
-StatusOr<std::unique_ptr<ServerStack>> ServerStack::Create(
+StatusOr<std::unique_ptr<ServeApp>> ServeApp::Create(
     const ServeConfig& config) {
   INFERX_RETURN_IF_ERROR(config.Validate());
   INFERX_LOG(INFO) << "inferx serve: model=" << config.model.model_dir
@@ -102,26 +102,26 @@ StatusOr<std::unique_ptr<ServerStack>> ServerStack::Create(
   return CreateForTest(config, std::move(tokenizers), std::move(engine));
 }
 
-StatusOr<std::unique_ptr<ServerStack>> ServerStack::CreateForTest(
+StatusOr<std::unique_ptr<ServeApp>> ServeApp::CreateForTest(
     const ServeConfig& config, std::unique_ptr<TokenizerPool> tokenizers,
     std::unique_ptr<EngineCore> engine) {
   if (tokenizers == nullptr) {
-    return InvalidArgumentError("ServerStack: tokenizer pool is required");
+    return InvalidArgumentError("ServeApp: tokenizer pool is required");
   }
-  return StatusOr<std::unique_ptr<ServerStack>>(std::unique_ptr<ServerStack>(
-      new ServerStack(config, std::move(tokenizers), std::move(engine))));
+  return StatusOr<std::unique_ptr<ServeApp>>(std::unique_ptr<ServeApp>(
+      new ServeApp(config, std::move(tokenizers), std::move(engine))));
 }
 
-ServerStack::ServerStack(const ServeConfig& config,
+ServeApp::ServeApp(const ServeConfig& config,
                          std::unique_ptr<TokenizerPool> tokenizers,
                          std::unique_ptr<EngineCore> engine)
     : impl_(std::make_unique<Impl>(config, std::move(tokenizers),
                                    std::move(engine))) {}
 
-ServerStack::~ServerStack() = default;
+ServeApp::~ServeApp() = default;
 
-Status ServerStack::Run() { return impl_->Run(); }
+Status ServeApp::Run() { return impl_->Run(); }
 
-void ServerStack::RequestShutdown() { impl_->RequestShutdown(); }
+void ServeApp::RequestShutdown() { impl_->RequestShutdown(); }
 
 }  // namespace inferx::server

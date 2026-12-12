@@ -19,6 +19,12 @@ struct SchedulerConfig {
   /// exposed as a CLI flag yet.
   int queue_capacity = 64;
 
+  /// Per-request output backpressure cap, in undelivered generated
+  /// tokens (docs/design_review.md §5.6): above it the request is
+  /// yielded from scheduling, and it resumes once the consumer drains
+  /// below cap/2. <= 0 disables. Not exposed as a CLI flag yet.
+  int64_t max_pending_tokens = 512;
+
   /// Whether a long prompt may be split across steps within the token budget. If false, a
   /// request with a prompt longer than the token budget is rejected.
   /// EXAMPLE: --no-enable-chunked-prefill

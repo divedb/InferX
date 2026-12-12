@@ -134,6 +134,13 @@ class EngineLoop {
   /// rejection as the stream's terminal.
   void SubmitToScheduler(SubmitCommand& submit);
 
+  /// Output backpressure (docs/design_review.md §5.6): a request whose
+  /// stream backlog tops `max_pending_tokens_` is paused in the
+  /// scheduler and its drain hook armed at cap/2 — the consumer's
+  /// drain enqueues a ResumeCommand which lands back in
+  /// DrainCommands.
+  void ApplyBackpressure(const ModelRunnerOutput& result);
+
   /// Pops every finished request and delivers its terminal.
   void FinishPass();
 
@@ -142,6 +149,8 @@ class EngineLoop {
 
   EngineCommandQueue queue_;
   OutputProcessor outputs_;
+  /// Per-request undelivered-token cap; <= 0 disables backpressure.
+  const std::int64_t max_pending_tokens_;
   std::unique_ptr<StepExecutor> executor_;
   /// Owned, but constructed against the borrowed attention runtime.
   std::unique_ptr<Scheduler> scheduler_;

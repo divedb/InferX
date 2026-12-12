@@ -10,6 +10,7 @@
 #include "inferx/config/model_config.h"
 #include "inferx/config/parallel_config.h"
 #include "inferx/config/scheduler_config.h"
+#include "inferx/core/device_runtime.h"
 #include "inferx/engine/input_batch.h"
 #include "inferx/models/load_options.h"
 #include "inferx/models/model.h"
@@ -46,7 +47,10 @@ class ModelRunner {
   Status ProfileRun(const SchedulerConfig& scheduler);
   Status InitializeKVCache(int64_t kv_bytes, const CacheConfig& cache,
                            const SchedulerConfig& scheduler);
-  Status CaptureGraphs(const ExecutionConfig& execution) const;
+  /// Captures the decode ladder when execution.enable_cuda_graphs and
+  /// the attention stack supports it (docs/design_review.md §5.7);
+  /// a no-op when disabled. Single rank only.
+  Status CaptureGraphs(const ExecutionConfig& execution);
   StatusOr<ModelRunnerOutput> ExecuteModel(const SchedulerOutput& step);
 
   attn::AttentionRuntime* Attention();
@@ -60,6 +64,35 @@ class ModelRunner {
   StatusOr<ModelRunnerOutput> ExecuteGroup(const SchedulerOutput& step);
   Status RunProfileStep(Allocator& scratch, int64_t max_tokens, int64_t max_seqs);
   Status RunStep(const SchedulerOutput& step, ModelRunnerOutput* out);
+
+  /// One captured uniform-decode batch size (docs/design_review.md
+  ///        §5.7): persistent IO tensors the recorded kernels read and
+  ///        write, plus the instantiated graph.
+  struct DecodeGraph {
+    DecodeGraph(int64_t bs, Tensor ids, Tensor pos, Tensor rows, Tensor out)
+        : batch_size(bs),
+          token_ids(std::move(ids)),
+          positions(std::move(pos)),
+          sample_rows(std::move(rows)),
+          logits(std::move(out)) {}
+
+    int64_t batch_size = 0;
+    OwnedGraphExec exec;
+    /// [batch_size] graph inputs, refreshed per replayed step.
+    Tensor token_ids;
+    Tensor positions;
+    /// [batch_size] = 0..batch_size-1 (uniform decode rows).
+    Tensor sample_rows;
+    /// [batch_size, vocab_size] graph output (row-gathered logits).
+    Tensor logits;
+  };
+
+  /// Captures one ladder size's decode forward + logits.
+  StatusOr<DecodeGraph> CaptureDecodeGraph(int64_t batch_size);
+
+  /// The captured graph for a decode step, or nullptr: smallest ladder
+  ///        size >= desc.num_reqs (pad rows run but are discarded).
+  DecodeGraph* PickGraph(const attn::BatchDesc& desc);
 
   std::vector<std::unique_ptr<Worker>> workers_;
   /// Persistent per-rank execution threads (workers 1..N-1), created by
@@ -91,6 +124,10 @@ class ModelRunner {
   /// \brief Recorded right after the sample readback copy; the only
   ///        thing the host waits on per step (see RunStep).
   OwnedEvent sample_event_{};
+
+  /// Captured uniform-decode graphs, sorted by batch_size (empty when
+  ///        graphs are disabled or unsupported).
+  std::vector<DecodeGraph> decode_graphs_;
 };
 }  // namespace inferx
 #endif  // INFERX_ENGINE_MODEL_RUNNER_H_

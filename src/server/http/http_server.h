@@ -45,7 +45,7 @@ class HttpServer {
   ///        registration.
   ///
   /// \param config Transport, auth, limits, and timeouts; validated by
-  ///               the CLI/config layer (and ServerStack::Create)
+  ///               the CLI/config layer (and ServeApp::Create)
   ///               before construction — asserted here in checked
   ///               builds, not re-validated at runtime.
   /// \param router The route table to mount; moved in — its handlers

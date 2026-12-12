@@ -39,4 +39,11 @@ std::optional<Request> RequestQueue::Erase(uint64_t request_id) {
   return std::nullopt;
 }
 
+Request* RequestQueue::Find(uint64_t request_id) {
+  for (Request& request : requests_) {
+    if (request.GetRequestId() == request_id) return &request;
+  }
+  return nullptr;
+}
+
 }  // namespace inferx

@@ -72,11 +72,11 @@ class EngineCore : public InferenceService {
   /// \brief Cancels a request (idempotent; unknown ids ignored).
   void Cancel(RequestId id) override;
 
-  // ---- Lifecycle (owned by the serving stack's assembly root;
+  // ---- Lifecycle (owned by the serving app's assembly root;
   //      handlers never see these) ----------------------------------------
 
   /// \brief Engine failure hook: invoked once, from the engine thread,
-  ///        when a fatal engine error forces shutdown. ServerStack wires
+  ///        when a fatal engine error forces shutdown. ServeApp wires
   ///        it to HttpServer::Shutdown().
   void SetFailureHook(std::function<void(Status)> on_failure);
 

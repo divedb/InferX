@@ -8,6 +8,8 @@
 #include "absl/container/flat_hash_set.h"
 
 #include "inferx/core/device_buffer.h"
+#include "inferx/core/shape.h"
+#include "inferx/core/tensor.h"
 #include "inferx/ops/attention/cache_spec_bridge.h"
 #include "inferx/ops/attention/cache_view.h"
 
@@ -31,6 +33,12 @@ std::string FormatSelection(std::int64_t layer, const AttentionSpec& spec,
 
 StatusOr<DeviceBuffer> AllocateBuffer(std::int64_t count, Device device) {
   return DeviceBuffer::Allocate(static_cast<size_t>(count) * sizeof(std::int32_t), device);
+}
+
+/// Non-owning rank-1 int32 tensor over a persistent metadata buffer.
+StatusOr<Tensor> BufferView(const DeviceBuffer& buffer, std::int64_t count,
+                            Device device) {
+  return Tensor::FromBlob(buffer.data(), DataType::kInt32, Shape({count}), device);
 }
 
 }  // namespace
@@ -181,6 +189,17 @@ StatusOr<std::unique_ptr<AttentionRuntime>> AttentionRuntime::Create(
     INFERX_ASSIGN_OR_RETURN(buffers.last_page_len, AllocateBuffer(limits.max_reqs, config.device));
   }
 
+  // 6. Per-group planning workspaces: the flash plan is caller-sized
+  // once ([3 * max_tokens + 1], docs on AttentionPlanWorkspace) so no
+  // kernel allocates on the step path — the graph-capture contract
+  // (docs/design_review.md §5.7).
+  runtime->plan_ws_.resize(runtime->num_groups_);
+  for (auto& ws : runtime->plan_ws_) {
+    INFERX_ASSIGN_OR_RETURN(
+        ws.plan, Tensor::Empty(DataType::kInt32,
+                               Shape({3 * limits.max_tokens + 1}), config.device));
+  }
+
   return runtime;
 }
 
@@ -226,8 +245,30 @@ StatusOr<StepContext> AttentionRuntime::BeginStep(const BatchDesc& desc,
                                       static_cast<std::int32_t>(cache_->GroupSkippedTokens(g, computed)));
     }
     step.groups[g].window_left = window_left;
+
+    // Step-open for the group's planning state (kernel selection +
+    // plan invalidation — once per step per group, not per layer). The
+    // tensors wrap this step's freshly built metadata buffers.
+    const DeviceMetaBuffers& buffers = group_buffers_[g];
+    INFERX_ASSIGN_OR_RETURN(Tensor kv_indptr,
+                            BufferView(buffers.kv_indptr, desc.num_reqs + 1, ctx.GetDevice()));
+    INFERX_ASSIGN_OR_RETURN(Tensor last_page_len,
+                            BufferView(buffers.last_page_len, desc.num_reqs, ctx.GetDevice()));
+    INFERX_RETURN_IF_ERROR(ops::BeginAttentionStep(
+        ctx, kv_indptr, last_page_len, step.groups[g].block_size,
+        desc.num_tokens, desc.num_reqs, plan_ws_[g]));
+    step.plan_ws[g] = &plan_ws_[g];
   }
   return step;
+}
+
+bool AttentionRuntime::SupportsUniformDecode() const noexcept {
+  for (const auto& builder : builders_) {
+    if (builder != nullptr && builder->GetGraphSupport() == GraphSupport::kNever) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace inferx::attn

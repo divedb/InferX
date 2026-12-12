@@ -8,11 +8,11 @@
 
 #include "fake_tokenizer.h"
 #include "inferx/engine/engine_core.h"
-#include "server/server_stack.h"
+#include "server/serve_app.h"
 #include "server/tokenizer_pool.h"
 #include "ylt/coro_http/coro_http_client.hpp"
 
-// Assembly-level tests over ServerStack: component construction order,
+// Assembly-level tests over ServeApp: component construction order,
 // the engine failure hook → frontend drain wiring, and graceful
 // teardown (docs/server_design.md §10, §13 Step 4).
 namespace inferx::server {
@@ -50,15 +50,15 @@ void WaitReady(const std::string& base) {
   FAIL() << "server did not become ready";
 }
 
-TEST(ServerStackTest, ServesWithoutEngineAndStopsGracefully) {
+TEST(ServeAppTest, ServesWithoutEngineAndStopsGracefully) {
   const std::string base = "http://127.0.0.1:" +
                            std::to_string(static_cast<int>(kPort));
-  auto stack = ServerStack::CreateForTest(TestConfig(kPort), FakePool(),
+  auto app = ServeApp::CreateForTest(TestConfig(kPort), FakePool(),
                                           /*engine=*/nullptr);
-  ASSERT_TRUE(stack.ok()) << stack.status();
+  ASSERT_TRUE(app.ok()) << app.status();
 
   Status run_status = OkStatus();
-  std::thread serve([&] { run_status = (*stack)->Run(); });
+  std::thread serve([&] { run_status = (*app)->Run(); });
   ASSERT_NO_FATAL_FAILURE(WaitReady(base));
 
   // No engine: completion routes unregistered (404)…
@@ -74,22 +74,22 @@ TEST(ServerStackTest, ServesWithoutEngineAndStopsGracefully) {
                 .status,
             200);
 
-  (*stack)->RequestShutdown();
+  (*app)->RequestShutdown();
   serve.join();
   EXPECT_TRUE(run_status.ok()) << run_status;
 }
 
-TEST(ServerStackTest, EngineFailureHookDrainsTheFrontend) {
+TEST(ServeAppTest, EngineFailureHookDrainsTheFrontend) {
   const std::string base = "http://127.0.0.1:" +
                            std::to_string(static_cast<int>(kPort + 1));
   auto engine = EngineCore::CreateForTest();
-  EngineCore* engine_raw = engine.get();  // The stack owns the engine.
-  auto stack = ServerStack::CreateForTest(TestConfig(kPort + 1), FakePool(),
+  EngineCore* engine_raw = engine.get();  // The app owns the engine.
+  auto app = ServeApp::CreateForTest(TestConfig(kPort + 1), FakePool(),
                                           std::move(engine));
-  ASSERT_TRUE(stack.ok()) << stack.status();
+  ASSERT_TRUE(app.ok()) << app.status();
 
   Status run_status = OkStatus();
-  std::thread serve([&] { run_status = (*stack)->Run(); });
+  std::thread serve([&] { run_status = (*app)->Run(); });
   ASSERT_NO_FATAL_FAILURE(WaitReady(base));
 
   // With the (stub) engine the completion routes are registered; the
