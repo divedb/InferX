@@ -1,6 +1,6 @@
 # InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
 
-Step 0 已完成，见[基线报告](engine_refactor_baseline.md)。Step 1–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+Step 0 和 Step 1 已完成，见[基线报告](engine_refactor_baseline.md)和下方取消验证记录。Step 2–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
 
 ## 目标与边界
 
@@ -71,12 +71,18 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 
 涉及 [EngineCore](../src/engine/engine_core.cc)、[EventStream](../include/inferx/core/event_stream.h)、[EngineLoop](../src/engine/engine_loop.cc) 和两个现有 service。
 
-- [ ] 在真实 EngineCore::Impl::Submit 中安装 abort hook。当前只有测试桩设置了该回调，真实流的 Cancel 无法触发队列命令。
-- [ ] 让 hook 捕获请求 ID 和可失效的弱引用。可将命令队列的生命周期改为共享持有，hook 只持 weak_ptr。禁止捕获裸 this 或强持有同一个 producer。入队失败时避免流析构误取消同 ID 的其他请求。
-- [ ] 在取消和终态交错时保证只完成一次。检查 EventStream 析构自动调用 Cancel、终态后释放 hook、加锁期间不调用外部回调。保持 CancelCommand 可在提交队列满时入队。
-- [ ] 用可控执行器走真实提交逻辑，覆盖等待、运行、背压暂停、队列关闭、引擎先销毁和重复取消。编码期间取消应在编码返回后停止提交，检查提交与安装回调之间的竞态。
+- [x] EngineCore::Impl::Submit 委托 EngineLoop::Submit，在成功入队后为真实流安装 abort hook。生产和 CPU 测试共用这一入口。
+- [x] 让 hook 捕获请求 ID 和可失效的弱引用。EngineLoop 持有命令队列，取消和恢复回调只持 weak_ptr。禁止捕获裸 this 或强持有同一个 producer。入队失败时避免流析构误取消同 ID 的其他请求。
+- [x] 在取消和终态交错时保证只完成一次。检查 EventStream 析构自动调用 Cancel、终态后释放 hook、加锁期间不调用外部回调。保持 CancelCommand 可在提交队列满时入队。
+- [x] 用可控执行器走真实提交逻辑，覆盖等待、运行、背压暂停、队列关闭、引擎先销毁和重复取消。编码期间取消应在编码返回后停止提交，检查提交与安装回调之间的竞态。
 
 **验收**：取消到达 Scheduler::AbortRequests，活跃请求和 KV 占用回落，仍在消费的流收到一次 kAborted。自然完成与取消竞争时允许先完成者胜出。仅运行 CreateForTest 的立即失败桩不足以验证本步。
+
+**验证记录**（2026-12-12）
+
+- Release 重新构建成功。Step 0 的 10 项测试及 scheduler_test 全部通过。引擎和会话层共 12 个取消相关用例各重复 50 次通过。CPU 参考后端验证运行中取消和丢弃暂停流后，KV 空闲块数恢复到提交前的值。
+- 沿用 Step 0 的 Qwen3-0.6B 断连探针。日志依次出现 `engine admitted request 7`、`engine aborted request 7`、`engine finished request 7`。断连时引擎活跃请求与 HTTP 在途请求均为 1，50 ms 采样时均已归零。Step 0 在 265 ms 采样时仍为 1。采样间隔只给出本次观测上界。
+- HTTP 层仍通过写失败感知流式断连。编码期间的取消测试直接操作会话流，未引入首写前的网络断连监听。
 
 ### Step 2 · 分离 HTTP 准入和推理会话
 

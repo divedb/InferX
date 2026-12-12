@@ -1,6 +1,5 @@
 #include "server/completion_service.h"
 
-#include <atomic>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -13,13 +12,6 @@
 namespace inferx::server {
 
 namespace {
-
-/// Consumer cancellation state, shared between the early abort hook
-/// (installed before the session spawns) and the session coroutine
-/// (which bridges it to the engine once submitted).
-struct CancelFlag {
-  std::atomic<bool> requested{false};
-};
 
 void FailSession(EventStreamProducer<CompletionEvent>& producer,
                   SessionFailurePhase phase, Status error) {
@@ -36,8 +28,7 @@ void FailSession(EventStreamProducer<CompletionEvent>& producer,
 ///        generation and releases when the frame unwinds.
 async_simple::coro::Lazy<void> RunSession(
     CompletionService::Deps deps, CompletionRequest request,
-    EventStreamProducer<CompletionEvent> producer, TaskPoster poster,
-    std::shared_ptr<CancelFlag> cancelled) {
+    EventStreamProducer<CompletionEvent> producer, TaskPoster poster) {
   // 1. Admit (drain-aware slot, held for the whole session).
   ServerState::Guard guard(*deps.state, /*gated=*/true);
   if (!guard.admitted()) {
@@ -57,6 +48,13 @@ async_simple::coro::Lazy<void> RunSession(
   }
   auto prompt_tokens = co_await deps.tokenizers->EncodeAsync(std::move(job),
                                                              poster);
+  if (producer.CancellationRequested()) {
+    CompletionEvent aborted;
+    aborted.kind = CompletionEvent::Kind::kTerminal;
+    aborted.reason = FinishReason::kAborted;
+    producer.Push(std::move(aborted));
+    co_return;
+  }
   if (!prompt_tokens.ok()) {
     FailSession(producer, SessionFailurePhase::kEncode,
                 prompt_tokens.status());
@@ -95,16 +93,8 @@ async_simple::coro::Lazy<void> RunSession(
   }
   auto engine = std::make_shared<RequestStream>(std::move(*submitted));
 
-  // Bridge consumer cancellation to the engine (the early hook only
-  // set the flag; a consumer dropped during the prologue is caught up
-  // here).
-  producer.SetAbortHook([cancelled, engine] {
-    cancelled->requested.store(true, std::memory_order_relaxed);
-    engine->Cancel();
-  });
-  if (cancelled->requested.load(std::memory_order_relaxed)) {
-    engine->Cancel();
-  }
+  // Also forwards cancellation that raced with Submit.
+  producer.SetAbortHook([engine] { engine->Cancel(); });
 
   // 5. Started: the handler may commit streaming headers now.
   CompletionEvent started;
@@ -171,13 +161,7 @@ CompletionStream CompletionService::StartSession(CompletionRequest request,
                                                  TaskPoster poster) {
   EventStreamProducer<CompletionEvent> producer{poster};
   CompletionStream stream = producer.MakeStream();
-  // Early cancellation: a consumer dropped before the engine exists
-  // still stops the session after submit (the flag is checked there).
-  auto cancelled = std::make_shared<CancelFlag>();
-  producer.SetAbortHook(
-      [cancelled] { cancelled->requested.store(true, std::memory_order_relaxed); });
-  RunSession(deps_, std::move(request), std::move(producer), poster,
-             std::move(cancelled))
+  RunSession(deps_, std::move(request), std::move(producer), poster)
       .start([](async_simple::Try<void>) {});
   return stream;
 }

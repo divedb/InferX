@@ -203,8 +203,9 @@ headers above.
 - `Next()` returns `nullopt` after the terminal event has been consumed.
   Events pushed after the terminal are dropped (the engine may emit
   trailing batches after aborting).
-- `Cancel()` forwards to the engine's abort path; the stream then
-  delivers a `kAborted` terminal. Idempotent, safe for unknown states.
+- `Cancel()` enqueues one `CancelCommand` through a weak queue reference.
+  If the scheduler aborts the request, the stream delivers `kAborted`.
+  A previously queued terminal wins, even before the consumer reads it.
 - **This is the process-boundary candidate**: the Submit/RequestStream
   API is complete enough that the engine could move behind an IPC/RPC
   implementation without touching the HTTP layer. In-process threads are
@@ -336,10 +337,10 @@ Both coroutines (session, handler) run on the caller's event loop via
 the poster — no extra threads. `CompletionEvent` /
 `EmbeddingEvent`/`SessionFailurePhase` are protocol-neutral: the
 service reports what failed and when; the handler owns the
-status-code/error-body mapping (`RespondSessionFailure`). Consumer
-cancellation bridges to the engine (the abort hook is upgraded once
-the engine stream exists; a drop during the prologue is caught up
-after submit). `completion_service_test` drives sessions over fake
+status-code/error-body mapping (`RespondSessionFailure`). The stream records cancellation even before an abort hook exists.
+After encoding, a cancelled session skips submission. If cancellation
+races with submission, installing the hook immediately cancels the
+returned engine stream. `completion_service_test` drives sessions over fake
 tokenizers and engines with no HTTP and no GPU.
 
 ---
@@ -367,12 +368,10 @@ tokenizers and engines with no HTTP and no GPU.
      admission slot releases
 ```
 
-Cancellation paths: today only the dead-streaming-connection case
-(write failure → `Cancel()` → `kAborted` terminal → finish frames).
-Client disconnect before the first write, the three per-request
-timeouts, and the drain deadline are pending (§14). All of them
-converge on `InferenceService::Cancel` → `kAborted` terminal → normal
-stream completion.
+A failed streaming write cancels the session and stops further writes.
+The session keeps its admission slot until it receives the engine terminal.
+Detecting disconnects before the first write and enforcing per-request
+timeouts and the drain deadline remain pending (§14).
 
 ---
 
@@ -683,7 +682,7 @@ ModelRunner stay oblivious to the serving stack.
 | Session | `CompletionService::StartSession` — admission, encode, context check, id, submit, and the token pump as one coroutine |
 | Submit | `InferenceService::Submit` — engine-side admission (shutting down → `FailedPrecondition`; queue full → `ResourceExhausted`), registers the stream |
 | Execute | engine thread (Scheduler + ModelRunner); invisible to the server |
-| Cancel | handler (write failure / disconnect / timeout) → `RequestStream::Cancel` → `EngineCore::Abort` → `Scheduler::AbortRequests` |
+| Cancel | handler (failed write) → session cancellation → `RequestStream::Cancel` → `CancelCommand` → `Scheduler::AbortRequests` |
 | Complete | Scheduler decides → engine thread `PopFinished` → terminal event → handler writes final frames |
 | Reclaim | KV blocks: Scheduler (`Release`); session state: coroutine frame; stream state: `shared_ptr<State>` released by both sides; request object: engine drops it at `PopFinished` |
 

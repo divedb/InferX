@@ -1,6 +1,5 @@
 #include "inferx/engine/engine_core.h"
 
-#include <chrono>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -35,18 +34,7 @@ class EngineCore::Impl {
   Impl& operator=(const Impl&) = delete;
 
   StatusOr<RequestStream> Submit(GenerateRequest request, TaskPoster poster) {
-    RequestStreamProducer producer{std::move(poster)};
-    RequestStream stream = producer.MakeStream();
-    if (request.arrival_time == 0.0) {
-      request.arrival_time = std::chrono::duration<double>(
-                                 std::chrono::steady_clock::now()
-                                     .time_since_epoch())
-                                 .count();
-    }
-    const Status pushed =
-        loop_->queue().Push(SubmitCommand{std::move(request), producer});
-    if (!pushed.ok()) return pushed;  // Queue full → 503; stopping → 503.
-    return stream;
+    return loop_->Submit(std::move(request), std::move(poster));
   }
 
   void Cancel(RequestId id) {
@@ -152,12 +140,6 @@ StatusOr<RequestStream> EngineCore::Submit(GenerateRequest request,
                          std::move(request.sampling), request.arrival_time);
 
   RequestStreamProducer producer{std::move(poster)};
-  producer.SetAbortHook([producer]() mutable {
-    StreamEvent aborted;
-    aborted.terminal = true;
-    aborted.reason = FinishReason::kAborted;
-    producer.Push(std::move(aborted));
-  });
   RequestStream stream = producer.MakeStream();
   StreamEvent failure;
   failure.terminal = true;

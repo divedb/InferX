@@ -13,8 +13,7 @@ namespace inferx::server {
 /// \brief Deterministic InferenceService for handler-level tests:
 ///        Submit emits one token batch (the canned tokens) then a
 ///        kStopped terminal, synchronously — the consumer's Next() is
-///        always ready and never suspends. Mirrors EngineCore's stub
-///        abort semantics.
+///        always ready and never suspends.
 class FakeInferenceService : public InferenceService {
  public:
   /// \param tokens The output tokens every submission emits.
@@ -28,13 +27,6 @@ class FakeInferenceService : public InferenceService {
   StatusOr<RequestStream> Submit(GenerateRequest request,
                                  TaskPoster poster) override {
     RequestStreamProducer producer{std::move(poster)};
-    producer.SetAbortHook([producer]() mutable {
-      StreamEvent aborted;
-      aborted.terminal = true;
-      aborted.reason = FinishReason::kAborted;
-      producer.Push(std::move(aborted));
-    });
-
     RequestStream stream = producer.MakeStream();
 
     StreamEvent batch;

@@ -1,6 +1,5 @@
 #include "server/embedding_service.h"
 
-#include <atomic>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -11,10 +10,6 @@
 namespace inferx::server {
 
 namespace {
-
-struct CancelFlag {
-  std::atomic<bool> requested{false};
-};
 
 void FailSession(EventStreamProducer<EmbeddingEvent>& producer,
                   SessionFailurePhase phase, Status error) {
@@ -29,8 +24,7 @@ void FailSession(EventStreamProducer<EmbeddingEvent>& producer,
 ///        here for the whole request).
 async_simple::coro::Lazy<void> RunSession(
     EmbeddingService::Deps deps, EmbeddingRequest request,
-    EventStreamProducer<EmbeddingEvent> producer, TaskPoster poster,
-    std::shared_ptr<CancelFlag> cancelled) {
+    EventStreamProducer<EmbeddingEvent> producer, TaskPoster poster) {
   // 1. Admit.
   ServerState::Guard guard(*deps.state, /*gated=*/true);
   if (!guard.admitted()) {
@@ -44,6 +38,11 @@ async_simple::coro::Lazy<void> RunSession(
   job.text = std::move(request.prompt);
   auto prompt_tokens = co_await deps.tokenizers->EncodeAsync(std::move(job),
                                                              poster);
+  if (producer.CancellationRequested()) {
+    FailSession(producer, SessionFailurePhase::kEngine,
+                absl::CancelledError("embedding cancelled before submission"));
+    co_return;
+  }
   if (!prompt_tokens.ok()) {
     FailSession(producer, SessionFailurePhase::kEncode,
                 prompt_tokens.status());
@@ -68,13 +67,8 @@ async_simple::coro::Lazy<void> RunSession(
   }
   auto engine = std::make_shared<RequestStream>(std::move(*submitted));
 
-  producer.SetAbortHook([cancelled, engine] {
-    cancelled->requested.store(true, std::memory_order_relaxed);
-    engine->Cancel();
-  });
-  if (cancelled->requested.load(std::memory_order_relaxed)) {
-    engine->Cancel();
-  }
+  // Also forwards cancellation that raced with Submit.
+  producer.SetAbortHook([engine] { engine->Cancel(); });
 
   // 4. Consume to the terminal: one event carries the vector.
   EmbeddingEvent event;
@@ -87,7 +81,10 @@ async_simple::coro::Lazy<void> RunSession(
       event.embedding = std::move(engine_event->embedding);
       event.prompt_tokens =
           static_cast<std::uint32_t>(engine_event->num_prompt_tokens);
-      if (!engine_event->error.ok()) {
+      if (engine_event->reason == FinishReason::kAborted) {
+        event.failure = SessionFailurePhase::kEngine;
+        event.error = absl::CancelledError("embedding cancelled");
+      } else if (!engine_event->error.ok()) {
         event.failure = SessionFailurePhase::kEngine;
         event.error = engine_event->error;
       }
@@ -114,11 +111,7 @@ EmbeddingStream EmbeddingService::StartSession(EmbeddingRequest request,
                                                TaskPoster poster) {
   EventStreamProducer<EmbeddingEvent> producer{poster};
   EmbeddingStream stream = producer.MakeStream();
-  auto cancelled = std::make_shared<CancelFlag>();
-  producer.SetAbortHook(
-      [cancelled] { cancelled->requested.store(true, std::memory_order_relaxed); });
-  RunSession(deps_, std::move(request), std::move(producer), poster,
-             std::move(cancelled))
+  RunSession(deps_, std::move(request), std::move(producer), poster)
       .start([](async_simple::Try<void>) {});
   return stream;
 }

@@ -15,6 +15,7 @@
 #include "fake_tokenizer.h"
 #include "inferx/engine/engine_core.h"
 #include "server/completion_service.h"
+#include "server/embedding_service.h"
 #include "server/server_state.h"
 #include "server/serving_types.h"
 #include "server/tokenizer_pool.h"
@@ -144,6 +145,7 @@ class PausedEngine final : public InferenceService {
   StatusOr<RequestStream> Submit(GenerateRequest request,
                                  TaskPoster poster) override {
     submitted = request.id;
+    if (on_submit) on_submit();
     producer = RequestStreamProducer(std::move(poster));
     producer.SetAbortHook([flag = cancelled] { *flag = true; });
     return producer.MakeStream();
@@ -153,15 +155,39 @@ class PausedEngine final : public InferenceService {
     if (id == submitted) *cancelled = true;
   }
 
+  std::function<void()> on_submit;
   RequestId submitted = 0;
   std::shared_ptr<std::atomic<bool>> cancelled =
       std::make_shared<std::atomic<bool>>(false);
   RequestStreamProducer producer;
 };
 
-TEST(CompletionServiceTest, CancellationBeforeEncodeResumesOrAfterFirstBatch) {
-  for (bool early : {true, false}) {
-    SCOPED_TRACE(early ? "before encode resumes" : "after first batch");
+TEST(CompletionServiceTest, CancellationBeforeEncodeResumesSkipsSubmission) {
+  ManualPoster poster;
+  auto pool = FakePool();
+  ASSERT_NE(pool, nullptr);
+  PausedEngine engine;
+  ServerState state{1};
+  CompletionService service{{&state, pool.get(), &engine, pool->vocab_info()}};
+  auto stream = service.StartSession(PlainPrompt("ab"), poster.poster());
+  ASSERT_TRUE(poster.WaitForPost());
+  EXPECT_EQ(state.inflight(), 1u);
+  stream.Cancel();
+  poster.Drain();
+
+  EXPECT_EQ(engine.submitted, 0u);
+  ASSERT_TRUE(stream.Next().await_ready());
+  auto terminal = stream.Next().await_resume();
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->kind, CompletionEvent::Kind::kTerminal);
+  EXPECT_EQ(terminal->reason, FinishReason::kAborted);
+  EXPECT_TRUE(stream.finished());
+  EXPECT_EQ(state.inflight(), 0u);
+}
+
+TEST(CompletionServiceTest, CancellationDuringSubmitOrAfterFirstBatch) {
+  for (bool during_submit : {true, false}) {
+    SCOPED_TRACE(during_submit ? "inside Submit" : "after first batch");
     ManualPoster poster;
     auto pool = FakePool();
     ASSERT_NE(pool, nullptr);
@@ -169,24 +195,19 @@ TEST(CompletionServiceTest, CancellationBeforeEncodeResumesOrAfterFirstBatch) {
     ServerState state{1};
     CompletionService service{{&state, pool.get(), &engine, pool->vocab_info()}};
     auto stream = service.StartSession(PlainPrompt("ab"), poster.poster());
-
+    if (during_submit) engine.on_submit = [&] { stream.Cancel(); };
     ASSERT_TRUE(poster.WaitForPost());
-    EXPECT_EQ(state.inflight(), 1u);
-    EXPECT_EQ(engine.submitted, 0u);
-    if (early) stream.Cancel();
     poster.Drain();
 
-    // Step 0 records the existing early-cancel behavior. Step 1 will skip
-    // submission altogether when cancellation precedes encode resumption.
     ASSERT_EQ(engine.submitted, 1u);
     ASSERT_TRUE(stream.Next().await_ready());
     auto started = stream.Next().await_resume();
     ASSERT_TRUE(started);
     EXPECT_EQ(started->kind, CompletionEvent::Kind::kStarted);
-    EXPECT_EQ(engine.cancelled->load(), early);
+    EXPECT_EQ(engine.cancelled->load(), during_submit);
     EXPECT_FALSE(stream.Next().await_ready());
 
-    if (!early) {
+    if (!during_submit) {
       StreamEvent batch;
       batch.tokens = {97, 98};
       engine.producer.Push(std::move(batch));
@@ -213,7 +234,42 @@ TEST(CompletionServiceTest, CancellationBeforeEncodeResumesOrAfterFirstBatch) {
     ASSERT_TRUE(terminal);
     EXPECT_EQ(terminal->kind, CompletionEvent::Kind::kTerminal);
     EXPECT_EQ(terminal->reason, FinishReason::kAborted);
-    EXPECT_EQ(terminal->completion_tokens, early ? 0u : 2u);
+    EXPECT_EQ(terminal->completion_tokens, during_submit ? 0u : 2u);
+    EXPECT_TRUE(stream.finished());
+    EXPECT_EQ(state.inflight(), 0u);
+  }
+}
+
+TEST(EmbeddingServiceTest, CancelBeforeAndDuringSubmission) {
+  for (bool early : {true, false}) {
+    SCOPED_TRACE(early ? "before encode resumes" : "inside Submit");
+    ManualPoster poster;
+    auto pool = FakePool();
+    ASSERT_NE(pool, nullptr);
+    PausedEngine engine;
+    ServerState state{1};
+    EmbeddingService service{{&state, pool.get(), &engine}};
+    auto stream = service.StartSession(EmbeddingRequest{"ab"}, poster.poster());
+    ASSERT_TRUE(poster.WaitForPost());
+    if (early) {
+      stream.Cancel();
+    } else {
+      engine.on_submit = [&] { stream.Cancel(); };
+    }
+    poster.Drain();
+    EXPECT_EQ(engine.submitted, early ? 0u : 1u);
+    if (!early) {
+      EXPECT_TRUE(engine.cancelled->load());
+      StreamEvent aborted;
+      aborted.terminal = true;
+      aborted.reason = FinishReason::kAborted;
+      engine.producer.Push(std::move(aborted));
+      poster.Drain();
+    }
+    ASSERT_TRUE(stream.Next().await_ready());
+    auto terminal = stream.Next().await_resume();
+    ASSERT_TRUE(terminal);
+    EXPECT_EQ(terminal->error.code(), absl::StatusCode::kCancelled);
     EXPECT_TRUE(stream.finished());
     EXPECT_EQ(state.inflight(), 0u);
   }

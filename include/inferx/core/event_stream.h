@@ -95,7 +95,13 @@ class EventStream {
   ~EventStream();
 
   EventStream(EventStream&&) = default;
-  EventStream& operator=(EventStream&&) = default;
+  EventStream& operator=(EventStream&& other) noexcept {
+    if (this != &other) {
+      Cancel();  // Replacing a live consumer also drops its request.
+      state_ = std::move(other.state_);
+    }
+    return *this;
+  }
   EventStream(const EventStream&) = delete;
   EventStream& operator=(const EventStream&) = delete;
 
@@ -111,6 +117,8 @@ class EventStream {
     /// Set when the terminal event has been consumed by Next().
     bool ended ABSL_GUARDED_BY(mu) = false;
     std::coroutine_handle<> waiter ABSL_GUARDED_BY(mu);
+    // Cancellation can precede hook installation (e.g. during encoding).
+    bool cancelled ABSL_GUARDED_BY(mu) = false;
     /// Installed by the producer; forwards cancellation.
     std::function<void()> abort_hook ABSL_GUARDED_BY(mu);
     /// Undelivered event weight (PendingWeight units): Push adds, the
@@ -161,8 +169,14 @@ class EventStreamProducer {
 
   /// \brief Installs the hook triggered by EventStream::Cancel
   ///        (typically forwards to the underlying generation's abort
-  ///        path). Replacing an earlier hook is allowed.
+  ///        path). A late hook runs immediately if already cancelled.
+  ///        Once terminal, hooks are discarded without being invoked.
   void SetAbortHook(std::function<void()> hook);
+
+  bool CancellationRequested() const {
+    absl::MutexLock lock(state_->mu);
+    return state_->cancelled;
+  }
 
   /// \brief The undelivered backlog in event units (tokens where the
   ///        event carries a token batch). Any thread.
@@ -230,7 +244,8 @@ class EventStream<Event>::NextAwaiter {
       if (detail::IsTerminalEvent(front)) state_->ended = true;
       const std::int64_t remaining =
           state_->pending.fetch_sub(weight, std::memory_order_relaxed) - weight;
-      if (state_->drain_armed && remaining < state_->drain_below) {
+      if (state_->drain_armed && !state_->cancelled &&
+          remaining < state_->drain_below) {
         state_->drain_armed = false;
         drain = std::move(state_->drain_hook);
       }
@@ -267,7 +282,9 @@ inline void EventStream<Event>::Cancel() {
   std::function<void()> hook;
   {
     absl::MutexLock lock(state_->mu);
-    hook = state_->abort_hook;
+    if (state_->terminated || state_->cancelled) return;
+    state_->cancelled = true;
+    hook.swap(state_->abort_hook);
   }
   if (hook) hook();
 }
@@ -292,10 +309,18 @@ template <typename Event>
 inline void EventStreamProducer<Event>::Push(Event event) {
   const std::int64_t weight = detail::PendingWeight(event);
   std::coroutine_handle<> to_resume;
+  // Destroy captures outside the lock: they may own another stream.
+  std::function<void()> retired_abort;
+  std::function<void()> retired_drain;
   {
     absl::MutexLock lock(state_->mu);
     if (state_->terminated) return;
     state_->terminated = detail::IsTerminalEvent(event);
+    if (state_->terminated) {
+      retired_abort.swap(state_->abort_hook);
+      retired_drain.swap(state_->drain_hook);
+      state_->drain_armed = false;
+    }
     state_->events.push_back(std::move(event));
     state_->pending.fetch_add(weight, std::memory_order_relaxed);
     to_resume = std::exchange(state_->waiter, std::coroutine_handle<>{});
@@ -309,23 +334,32 @@ template <typename Event>
 inline void EventStreamProducer<Event>::ArmDrain(std::int64_t threshold,
                                                  std::function<void()> hook) {
   absl::MutexLock lock(state_->mu);
+  if (state_->terminated || state_->cancelled) return;
   state_->drain_below = threshold;
-  state_->drain_hook = std::move(hook);
+  state_->drain_hook.swap(hook);
   state_->drain_armed = true;
 }
 
 template <typename Event>
 inline void EventStreamProducer<Event>::DisarmDrain() {
+  std::function<void()> retired;
   absl::MutexLock lock(state_->mu);
   state_->drain_armed = false;
-  state_->drain_hook = nullptr;
+  retired.swap(state_->drain_hook);
 }
 
 template <typename Event>
 inline void EventStreamProducer<Event>::SetAbortHook(
     std::function<void()> hook) {
-  absl::MutexLock lock(state_->mu);
-  state_->abort_hook = std::move(hook);
+  {
+    absl::MutexLock lock(state_->mu);
+    if (state_->terminated) return;
+    if (!state_->cancelled) {
+      state_->abort_hook.swap(hook);
+      return;
+    }
+  }
+  if (hook) hook();
 }
 
 }  // namespace inferx

@@ -141,12 +141,7 @@ class EngineLoopTest : public ::testing::Test {
     request.id = id;
     request.prompt_tokens = std::move(prompt);
     request.sampling.max_tokens = max_tokens;
-    RequestStreamProducer producer{std::move(poster)};
-    RequestStream stream = producer.MakeStream();
-    EXPECT_TRUE(loop_->queue()
-                    .Push(SubmitCommand{std::move(request), producer})
-                    .ok());
-    return stream;
+    return loop_->Submit(std::move(request), std::move(poster)).value();
   }
 
   /// Drives StepOnce until the scheduler is empty or a bound fires.
@@ -236,7 +231,7 @@ TEST_F(EngineLoopTest, EosTokenStopsGeneration) {
 TEST_F(EngineLoopTest, CancelBeforeExecutionFinishesAborted) {
   QueuedPoster poster;
   RequestStream stream = Submit(1, {1, 2, 3}, /*max_tokens=*/8, poster.poster());
-  EXPECT_TRUE(loop_->queue().Push(CancelCommand{.id = 1}).ok());
+  stream.Cancel();
 
   // One step drains both commands: submit is admitted, then aborted
   // before anything executes. The plan is empty, but the finish pass
@@ -252,14 +247,16 @@ TEST_F(EngineLoopTest, CancelBeforeExecutionFinishesAborted) {
 }
 
 TEST_F(EngineLoopTest, CancelAfterOneTokenFinishesAborted) {
+  const auto free = runtime_->BlockPool()->NumFreeBlocks();
   RequestStream stream = Submit(1, {1, 2, 3}, /*max_tokens=*/8, InlinePoster());
   ASSERT_TRUE(loop_->StepOnce().ok());
 
+  EXPECT_LT(runtime_->BlockPool()->NumFreeBlocks(), free);
   // One token out, then the consumer cancels.
   auto token_event = Take(stream);
   ASSERT_TRUE(token_event.has_value());
   EXPECT_EQ(token_event->tokens, (std::vector<TokenId>{kToken}));
-  EXPECT_TRUE(loop_->queue().Push(CancelCommand{.id = 1}).ok());
+  stream.Cancel();
 
   // The next step drains the cancel; the scheduler has no requests, so
   // the plan is empty — the terminal must still be delivered.
@@ -267,6 +264,81 @@ TEST_F(EngineLoopTest, CancelAfterOneTokenFinishesAborted) {
   auto terminal = Take(stream);
   ASSERT_TRUE(terminal.has_value());
   EXPECT_EQ(terminal->reason, FinishReason::kAborted);
+  EXPECT_FALSE(loop_->scheduler().HasRequests());
+  EXPECT_EQ(runtime_->BlockPool()->NumFreeBlocks(), free);
+  EXPECT_FALSE(Take(stream));
+}
+
+TEST_F(EngineLoopTest, DroppingPausedStreamReleasesKvWithoutDraining) {
+  SchedulerConfig config;
+  config.max_pending_tokens = 2;
+  loop_ = std::make_unique<EngineLoop>(
+      config, std::vector<TokenId>{kEos}, *runtime_,
+      std::make_unique<EchoExecutor>(kToken));
+  const auto free = runtime_->BlockPool()->NumFreeBlocks();
+  {
+    auto stream = Submit(1, {1, 2}, 8, InlinePoster());
+    for (int i = 0; i < 3; ++i) ASSERT_TRUE(loop_->StepOnce().ok());
+    ASSERT_TRUE(loop_->scheduler().IsPaused(1));
+    EXPECT_LT(runtime_->BlockPool()->NumFreeBlocks(), free);
+  }
+  ASSERT_TRUE(loop_->StepOnce().ok());
+  EXPECT_FALSE(loop_->scheduler().HasRequests());
+  EXPECT_EQ(loop_->outputs().PendingTokens(1), -1);
+  EXPECT_EQ(runtime_->BlockPool()->NumFreeBlocks(), free);
+}
+
+TEST_F(EngineLoopTest, ReplacingConsumerAbortsOnlyItsPreviousRequest) {
+  auto stream = Submit(1, {1}, 8, InlinePoster());
+  stream = Submit(2, {2}, 1, InlinePoster());
+  ASSERT_TRUE(loop_->StepOnce().ok());
+  EXPECT_FALSE(loop_->scheduler().HasRequests());
+  ASSERT_TRUE(Take(stream));
+  auto terminal = Take(stream);
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->reason, FinishReason::kLengthCapped);
+}
+
+TEST_F(EngineLoopTest, RepeatedCancelQueuesOnceEvenWhenSubmitQueueFull) {
+  SchedulerConfig config;
+  config.queue_capacity = 1;
+  loop_ = std::make_unique<EngineLoop>(
+      config, std::vector<TokenId>{kEos}, *runtime_,
+      std::make_unique<EchoExecutor>(kToken));
+  auto stream = Submit(1, {1}, 8, InlinePoster());
+  stream.Cancel();
+  stream.Cancel();
+  int cancels = 0;
+  loop_->queue().DrainTo([&](EngineCommand& command) {
+    if (auto* cancel = std::get_if<CancelCommand>(&command)) {
+      EXPECT_EQ(cancel->id, 1u);
+      ++cancels;
+    }
+  });
+  EXPECT_EQ(cancels, 1);
+}
+
+TEST_F(EngineLoopTest, TerminalBeforeConsumptionSuppressesCancellation) {
+  {
+    auto stream = Submit(1, {1}, 1, InlinePoster());
+    ASSERT_TRUE(loop_->StepOnce().ok());
+    stream.Cancel();
+  }
+  loop_->queue().DrainTo([](EngineCommand&) { FAIL() << "unexpected command"; });
+}
+
+TEST_F(EngineLoopTest, StreamCanOutliveLoopAndDrainPausedBacklog) {
+  SchedulerConfig config;
+  config.max_pending_tokens = 2;
+  loop_ = std::make_unique<EngineLoop>(
+      config, std::vector<TokenId>{kEos}, *runtime_,
+      std::make_unique<EchoExecutor>(kToken));
+  auto stream = Submit(1, {1}, 8, InlinePoster());
+  for (int i = 0; i < 3; ++i) ASSERT_TRUE(loop_->StepOnce().ok());
+  ASSERT_TRUE(loop_->scheduler().IsPaused(1));
+  loop_.reset();  // Neither a pending resume nor an abort can borrow the loop.
+  for (int i = 0; i < 3; ++i) ASSERT_TRUE(Take(stream));
+  stream.Cancel();
 }
 
 TEST_F(EngineLoopTest, EmptyStepStillDeliversFinish) {
@@ -340,10 +412,11 @@ TEST_F(EngineLoopTest, CommandQueueFullRejectsSubmit) {
       std::make_unique<EchoExecutor>(kToken));
 
   RequestStream first = Submit(1, {1}, /*max_tokens=*/1, InlinePoster());
-  const Status overflow =
-      loop_->queue().Push(SubmitCommand{GenerateRequest{.id = 2}, RequestStreamProducer{InlinePoster()}});
+  // Reusing the ID here catches accidental aborts from a rejected stream.
+  auto overflow = loop_->Submit(GenerateRequest{.id = 1, .prompt_tokens = {2}},
+                                InlinePoster());
   ASSERT_FALSE(overflow.ok());
-  EXPECT_EQ(overflow.code(), absl::StatusCode::kResourceExhausted);
+  EXPECT_EQ(overflow.status().code(), absl::StatusCode::kResourceExhausted);
   ASSERT_TRUE(RunToQuiescence().ok());
   // Token batch, then terminal.
   EXPECT_TRUE(Take(first).has_value());
@@ -358,6 +431,7 @@ TEST_F(EngineLoopTest, StopFailsPendingAndLiveStreams) {
   ASSERT_TRUE(loop_->StepOnce().ok());  // Admitted, one token out.
 
   loop_->queue().RequestStop();
+  stream.Cancel();  // Shutdown has already closed the queue.
   const Status step = loop_->StepOnce();  // Drains Stop; returns.
   ASSERT_TRUE(step.ok());
   EXPECT_TRUE(loop_->stop_requested());
@@ -460,6 +534,31 @@ TEST_F(EngineLoopTest, BackpressureDisabledNeverPauses) {
 }
 
 // ---- The threaded Run() path ---------------------------------------------
+
+TEST_F(EngineLoopTest, CancelWakesPausedEngineAndDeliversSingleTerminal) {
+  SchedulerConfig config;
+  config.max_pending_tokens = 2;
+  loop_ = std::make_unique<EngineLoop>(
+      config, std::vector<TokenId>{kEos}, *runtime_,
+      std::make_unique<EchoExecutor>(kToken));
+  QueuedPoster poster;
+  auto stream = Submit(1, {1}, 8, poster.poster());
+  for (int i = 0; i < 3; ++i) ASSERT_TRUE(loop_->StepOnce().ok());
+  ASSERT_TRUE(loop_->scheduler().IsPaused(1));
+
+  std::thread engine([this] { loop_->Run(); });
+  stream.Cancel();
+  std::vector<TokenId> tokens;
+  auto terminal = CollectStream(stream, poster, tokens);
+  loop_->queue().RequestStop();
+  engine.join();
+
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->reason, FinishReason::kAborted);
+  EXPECT_EQ(tokens.size(), 3u);
+  EXPECT_FALSE(Take(stream));
+  EXPECT_FALSE(loop_->scheduler().HasRequests());
+}
 
 TEST_F(EngineLoopTest, RunWakesOnSubmitAndDeliversAcrossThreads) {
   std::thread engine([this] { loop_->Run(); });

@@ -28,6 +28,9 @@ sequenceDiagram
     end
     S->>T: co_await EncodeAsync<br/>(chat模板渲染 或 裸prompt)
     T-->>S: prompt_tokens
+    break 消费者已取消
+        S-->>H: kTerminal(kAborted)，跳过提交
+    end
     S->>S: prompt_tokens+max_tokens ≤ model_max_len?<br/>否则 kContextLength → 400
     S->>Q: engine->Submit(GenerateRequest{ids,sampling}, poster)<br/>= Push SubmitCommand (唤醒引擎线程)
     Q-->>S: RequestStream (engine->Next() 的消费端)
@@ -130,6 +133,11 @@ drain hook 在消费者线程触发，所以 resume 必须走命令队列回到�
 | 客户端断连 | write_chunked 返回 false | `stream.Cancel()` → abort hook →<br/>`RequestStream::Cancel()` → CancelCommand →<br/>Scheduler.AbortRequests → kAborted terminal |
 | 引擎内部错 | ExecuteModel/UpdateFromOutput 失败 | fatal → FireFailure + 所有存活流 DeliverError |
 | stream 提前终结 | prologue 阶段 terminal | 头未提交 → 干净 HTTP 错误码（非 SSE） |
+
+会话流在锁内记录取消。编码返回时若已取消，直接结束，不分配请求 ID。
+提交期间收到的取消由随后安装的回调立即转发。引擎流只在入队成功后交给调用方，
+取消和背压恢复回调均通过弱引用访问命令队列。取消时若已排入终态，保留原终态。
+HTTP 层通过流式写失败检测断连，编码期间的主动取消需要调用方取消或释放流。
 
 ## 5. Request 状态（调度器视角）
 

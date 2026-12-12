@@ -20,7 +20,7 @@ StatusOr<ModelRunnerOutput> ModelRunnerStepExecutor::Execute(
 EngineLoop::EngineLoop(SchedulerConfig config, std::vector<TokenId> eos_token_ids,
                        attn::AttentionRuntime& attention,
                        std::unique_ptr<StepExecutor> executor)
-    : queue_(static_cast<std::size_t>(config.queue_capacity)),
+    : queue_(std::make_shared<EngineCommandQueue>(config.queue_capacity)),
       max_pending_tokens_(config.max_pending_tokens),
       executor_(std::move(executor)),
       scheduler_(std::make_unique<Scheduler>(config, std::move(eos_token_ids),
@@ -30,6 +30,22 @@ EngineLoop::~EngineLoop() = default;
 
 Scheduler& EngineLoop::scheduler() { return *scheduler_; }
 
+StatusOr<RequestStream> EngineLoop::Submit(GenerateRequest request, TaskPoster poster) {
+  if (request.arrival_time == 0.0) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    request.arrival_time = std::chrono::duration<double>(now).count();
+  }
+  const RequestId id = request.id;
+  RequestStreamProducer producer{std::move(poster)};
+  // Publish the stream only after acceptance. A failed submit must never
+  // cancel an existing request, even if the caller reused its ID.
+  INFERX_RETURN_IF_ERROR(queue_->Push(SubmitCommand{std::move(request), producer}));
+  producer.SetAbortHook([weak = std::weak_ptr(queue_), id] {
+    if (auto queue = weak.lock()) (void)queue->Push(CancelCommand{id});
+  });
+  return producer.MakeStream();
+}
+
 void EngineLoop::Run() {
   Status fatal = OkStatus();
   for (;;) {
@@ -38,7 +54,7 @@ void EngineLoop::Run() {
     // are inert, so an all-paused engine waits for the consumer's
     // drain to enqueue the resume (evaluated under the queue's lock;
     // the scheduler is engine-thread-confined).
-    queue_.WaitUntilReady([this] { return scheduler_->HasSchedulableRequests(); });
+    queue_->WaitUntilReady([this] { return scheduler_->HasSchedulableRequests(); });
 
     const Status step = StepOnce();
     if (!step.ok()) {
@@ -50,11 +66,11 @@ void EngineLoop::Run() {
 
   // Exit path — nobody will drain this queue again. Reject later
   // submits, fail the ones still queued, fail every live stream.
-  queue_.RequestStop();
+  queue_->RequestStop();
   const Status exit_status =
       fatal.ok() ? FailedPreconditionError("engine is shutting down") : fatal;
   if (!fatal.ok()) FireFailure(fatal);
-  queue_.DrainTo([&](EngineCommand& command) {
+  queue_->DrainTo([&](EngineCommand& command) {
     if (auto* submit = std::get_if<SubmitCommand>(&command)) {
       OutputProcessor::DeliverError(submit->producer, exit_status);
     }
@@ -101,14 +117,16 @@ Status EngineLoop::StepOnce() {
 }
 
 void EngineLoop::DrainCommands() {
-  queue_.DrainTo([this](EngineCommand& command) {
+  queue_->DrainTo([this](EngineCommand& command) {
     if (auto* submit = std::get_if<SubmitCommand>(&command)) {
       SubmitToScheduler(*submit);
     } else if (auto* cancel = std::get_if<CancelCommand>(&command)) {
       // The abort lands in the scheduler now; the kAborted terminal
       // flows through the finish pass of this (or the next) step.
       const std::uint64_t ids[] = {cancel->id};
-      scheduler_->AbortRequests(absl::MakeConstSpan(ids));
+      if (!scheduler_->AbortRequests(absl::MakeConstSpan(ids)).empty()) {
+        INFERX_VLOG(1) << "engine aborted request " << cancel->id;
+      }
     } else if (auto* resume = std::get_if<ResumeCommand>(&command)) {
       // The consumer drained below cap/2 — un-hold the request. A
       // dead id (finished/aborted meanwhile) is a no-op.
@@ -118,7 +136,7 @@ void EngineLoop::DrainCommands() {
       // Draining the stop must also stop the queue itself: later
       // Pushes would otherwise succeed into a queue nobody drains.
       // RequestStop is idempotent; its extra Stop command is harmless.
-      queue_.RequestStop();
+      queue_->RequestStop();
     }
   });
 }
@@ -153,8 +171,9 @@ void EngineLoop::ApplyBackpressure(const ModelRunnerOutput& result) {
     // cap/2 fires the hook once — it relays the resume through the
     // command queue (the drain runs on the consumer's thread, so the
     // engine thread is woken like any other producer).
-    outputs_.ArmDrain(id, max_pending_tokens_ / 2,
-                      [this, id] { (void)queue_.Push(ResumeCommand{id}); });
+    outputs_.ArmDrain(id, max_pending_tokens_ / 2, [weak = std::weak_ptr(queue_), id] {
+      if (auto queue = weak.lock()) (void)queue->Push(ResumeCommand{id});
+    });
     INFERX_VLOG(1) << "engine paused request " << id
                    << " (output backlog over " << max_pending_tokens_
                    << " tokens)";

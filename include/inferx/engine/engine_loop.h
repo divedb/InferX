@@ -88,7 +88,10 @@ class EngineLoop {
   EngineLoop& operator=(const EngineLoop&) = delete;
 
   /// \brief The submission surface (HTTP threads push here).
-  EngineCommandQueue& queue() { return queue_; }
+  [[nodiscard]] StatusOr<RequestStream> Submit(GenerateRequest request,
+                                                TaskPoster poster);
+
+  EngineCommandQueue& queue() { return *queue_; }
 
   /// \brief The delivery side (engine thread only, plus tests).
   OutputProcessor& outputs() { return outputs_; }
@@ -147,7 +150,8 @@ class EngineLoop {
   /// Fires the failure hook exactly once. Any thread.
   void FireFailure(Status status);
 
-  EngineCommandQueue queue_;
+  // Consumer callbacks borrow this queue weakly and may outlive the loop.
+  const std::shared_ptr<EngineCommandQueue> queue_;
   OutputProcessor outputs_;
   /// Per-request undelivered-token cap; <= 0 disables backpressure.
   const std::int64_t max_pending_tokens_;
