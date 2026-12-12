@@ -11,7 +11,7 @@
 #include "asio.hpp"
 #include "json/json.h"
 
-#include "fake_engine.h"
+#include "test_core.h"
 #include "fake_tokenizer.h"
 #include "session_test_support.h"
 #include "inferx/sampling/sampling_params.h"
@@ -22,7 +22,7 @@
 #include "ylt/coro_http/coro_http_client.hpp"
 
 // End-to-end tests over the real coro_http frontend: a HttpServer backed
-// by a FakeTokenizer pool and a FakeInferenceService (emits {97, 98} →
+// by a FakeTokenizer pool and a CPU step executor (emits {97, 98} →
 // "ab" then stops) — the full completion flow runs without a GPU. A
 // separate engine-less server asserts the 404 semantics.
 namespace inferx::server {
@@ -64,8 +64,8 @@ ServerConfig TestConfig(std::uint16_t port) {
 
 class HttpServerTest : public ::testing::Test {
  protected:
-  virtual std::unique_ptr<FakeInferenceService> MakeEngine() {
-    return std::make_unique<FakeInferenceService>(std::vector<TokenId>{97, 98});
+  virtual std::unique_ptr<EngineCore> MakeEngine() {
+    return test::MakeCore();
   }
 
   virtual std::size_t QueueLimit() const { return 8; }
@@ -207,7 +207,7 @@ TEST_F(HttpServerTest, DetokenizeEndToEnd) {
 }
 
 TEST_F(HttpServerTest, TextCompletionBufferedEndToEnd) {
-  // FakeTokenizer encodes "ab" → {97, 98}; the fake engine emits those
+  // FakeTokenizer encodes "ab" → {97, 98}; the CPU executor emits those
   // back; Decode → "ab" in the response.
   auto result = Post("/v1/completions", R"({"prompt":"ab"})");
   ASSERT_FALSE(result.net_err);
@@ -227,7 +227,7 @@ TEST_F(HttpServerTest, TextCompletionBufferedEndToEnd) {
 
 TEST_F(HttpServerTest, ChatCompletionBufferedEndToEnd) {
   // Chat renders the template (FakeTokenizer: "PROMPT[...]") then
-  // encodes; the fake engine's output is the response content.
+  // encodes; the CPU executor's output is the response content.
   auto result = Post("/v1/chat/completions",
                      R"({"messages":[{"role":"user","content":"hi"}]})");
   ASSERT_FALSE(result.net_err);
@@ -261,7 +261,7 @@ TEST_F(HttpServerTest, StreamingFramesMatchCompletionProtocol) {
     std::string line;
     std::string id;
     Json::Int64 created = 0;
-    for (int i = 0; i < (chat ? 3 : 2); ++i) {
+    for (int i = 0; i < (chat ? 4 : 3); ++i) {
       ASSERT_TRUE(std::getline(frames, line));
       ASSERT_TRUE(line.starts_with("data: ")) << line;
       const auto frame = ParseJson(line.substr(6));
@@ -276,7 +276,7 @@ TEST_F(HttpServerTest, StreamingFramesMatchCompletionProtocol) {
       EXPECT_EQ(frame["model"].asString(), "test-model");
       EXPECT_EQ(frame["object"].asString(),
                 chat ? "chat.completion.chunk" : "text_completion");
-      if (i == 2) {
+      if (i == 3) {
         const auto& usage = frame["usage"];
         EXPECT_EQ(usage["completion_tokens"].asInt(), 2);
         EXPECT_GT(usage["prompt_tokens"].asInt(), 0);
@@ -287,9 +287,9 @@ TEST_F(HttpServerTest, StreamingFramesMatchCompletionProtocol) {
         const auto& choice = frame["choices"][0];
         EXPECT_EQ(choice["index"].asUInt(), 0u);
         ASSERT_TRUE(choice.isMember("finish_reason"));
-        if (i == 0) {
+        if (i < 2) {
           EXPECT_TRUE(choice["finish_reason"].isNull());
-          EXPECT_EQ(chat ? choice["delta"]["content"] : choice["text"], "ab");
+          EXPECT_EQ(chat ? choice["delta"]["content"] : choice["text"], i == 0 ? "a" : "b");
         } else {
           EXPECT_EQ(choice["finish_reason"], "stop");
         }
@@ -342,24 +342,21 @@ enum class EmbeddingResultCase { kVector, kEmpty, kError };
 class EmbeddingHttpTest : public HttpServerTest,
                           public ::testing::WithParamInterface<EmbeddingResultCase> {
  protected:
-  std::unique_ptr<FakeInferenceService> MakeEngine() override {
+  std::unique_ptr<EngineCore> MakeEngine() override {
     std::vector<float> vector;
     Status error = OkStatus();
     if (GetParam() == EmbeddingResultCase::kVector) vector = {0.25f, -0.5f};
     if (GetParam() == EmbeddingResultCase::kError) {
       error = absl::UnavailableError("backend unavailable");
     }
-    return std::make_unique<FakeInferenceService>(
-        std::vector<TokenId>{97}, std::move(vector), std::move(error));
+    return test::EmbeddingCore(std::move(vector), std::move(error));
   }
 };
 
 TEST_P(EmbeddingHttpTest, MatchesDirectEngineResult) {
   test::ManualPoster poster;
   auto stream = engine_->Embed({"ab"}, poster.poster());
-  ASSERT_TRUE(poster.WaitForPost());
-  poster.Drain();
-  ASSERT_TRUE(stream.Next().await_ready());
+  ASSERT_TRUE(poster.WaitReady(stream));
   auto direct = stream.Next().await_resume();
   ASSERT_TRUE(direct);
   ASSERT_TRUE(stream.finished());
@@ -409,33 +406,26 @@ TEST_F(FullEncodeQueueTest, EncodeFailureReleasesAdmission) {
 // submissions complete normally so a broken admission gate cannot hang a test.
 class HeldSessionTest : public HttpServerTest {
  protected:
-  class Engine : public FakeInferenceService {
-   public:
-    Engine() : FakeInferenceService({97, 98}) {}
-
-    StatusOr<RequestStream> Submit(Request request,
-                                   TaskPoster poster) override {
-      if (request.GetRequestId() != 1) {
-        return FakeInferenceService::Submit(std::move(request), std::move(poster));
+  std::unique_ptr<EngineCore> MakeEngine() override {
+    submitted_ = submitted_promise_.get_future();
+    cancelled_ = cancelled_promise_.get_future();
+    return test::ScriptedCore([this](EngineCommand& command) {
+      if (auto* submit = std::get_if<SubmitCommand>(&command)) {
+        if (submit->request.GetRequestId() == 1) {
+          submitted_promise_.set_value(submit->producer);
+        } else {
+          StreamEvent done;
+          done.terminal = true;
+          submit->producer.Push(std::move(done));
+        }
+      } else if (auto* cancel = std::get_if<CancelCommand>(&command)) {
+        if (cancel->id == 1) cancelled_promise_.set_value();
       }
-      RequestStreamProducer producer{std::move(poster)};
-      producer.SetAbortHook([this] { cancelled.set_value(); });
-      auto stream = producer.MakeStream();
-      submitted.set_value(producer);
-      return stream;
-    }
-
-    std::promise<RequestStreamProducer> submitted;
-    std::promise<void> cancelled;
-  };
-
-  std::unique_ptr<FakeInferenceService> MakeEngine() override {
-    auto engine = std::make_unique<Engine>();
-    submitted_ = engine->submitted.get_future();
-    cancelled_ = engine->cancelled.get_future();
-    return engine;
+    });
   }
 
+  std::promise<RequestStreamProducer> submitted_promise_;
+  std::promise<void> cancelled_promise_;
   std::future<RequestStreamProducer> submitted_;
   std::future<void> cancelled_;
 };

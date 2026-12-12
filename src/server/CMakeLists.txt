@@ -15,19 +15,15 @@ inferx_add_library(
     http/system_handler.cc
   PRIVATE_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/server
   DEPS
-    inferx::engine
-    inferx::tokenizer
     inferx::config
     inferx::core
+    inferx::sampling
+  PRIVATE_DEPS
+    inferx::engine
+    inferx::yalantinglibs
     JsonCpp::JsonCpp
     absl::status
-    absl::statusor
     absl::strings
-    absl::synchronization
-    absl::time
-    absl::flat_hash_map
-  PRIVATE_DEPS
-    inferx::yalantinglibs
 )
 
 # Dependency direction: the engine never links the serving stack.

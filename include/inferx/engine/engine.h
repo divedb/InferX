@@ -11,7 +11,7 @@
 #include "inferx/config/execution_config.h"
 #include "inferx/config/parallel_config.h"
 #include "inferx/config/scheduler_config.h"
-#include "inferx/engine/inference_service.h"
+#include "inferx/engine/engine_core.h"
 #include "inferx/engine/session_types.h"
 #include "inferx/tokenizer/tokenizer_pool.h"
 
@@ -19,7 +19,8 @@ namespace inferx {
 
 struct SessionResources;
 
-/// Owns the tokenizer workers and the inference backend independently of HTTP.
+/// Owns the tokenizer pool, EngineCore and one ID sequence shared by all
+/// generation and embedding sessions.
 class Engine {
  public:
   static StatusOr<std::unique_ptr<Engine>> Create(
@@ -31,7 +32,7 @@ class Engine {
   /// A null backend provides only tokenization, without loading a model.
   static StatusOr<std::unique_ptr<Engine>> CreateForTest(
       std::unique_ptr<TokenizerPool> tokenizers,
-      std::unique_ptr<InferenceService> backend);
+      std::unique_ptr<EngineCore> backend);
 
   ~Engine();
   Engine(const Engine&) = delete;
@@ -52,6 +53,8 @@ class Engine {
   /// Unimplemented after submission. Keep the poster running until delivery.
   [[nodiscard]] EmbeddingStream Embed(EmbeddingInput input, TaskPoster poster);
 
+  /// Idempotent. Unknown and already finished IDs are ignored.
+  void Cancel(RequestId id);
   void SetFailureHook(std::function<void(Status)> hook);
   /// Reject new work and let accepted encode jobs finish.
   void RequestStop();
@@ -59,11 +62,9 @@ class Engine {
   void WaitStopped();
 
  private:
-  SessionResources Resources() const;
   Engine(std::unique_ptr<TokenizerPool> tokenizers,
-         std::unique_ptr<InferenceService> backend);
-  class Impl;
-  std::unique_ptr<Impl> impl_;
+         std::unique_ptr<EngineCore> backend);
+  std::shared_ptr<SessionResources> resources_;
 };
 
 }  // namespace inferx

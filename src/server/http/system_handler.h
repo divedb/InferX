@@ -47,8 +47,7 @@ class HealthHttpHandler : public HttpHandler {
   ServerState* state_;
 };
 
-/// \brief GET /metrics — in-flight accounting (engine stats join via
-///        InferenceService::Health in a later step).
+/// \brief GET /metrics — in-flight accounting.
 class MetricsHttpHandler : public HttpHandler {
  public:
   /// \param state In-flight counter source (must be non-null).

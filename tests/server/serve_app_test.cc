@@ -10,6 +10,7 @@
 #include "asio.hpp"
 
 #include "fake_tokenizer.h"
+#include "test_core.h"
 #include "inferx/engine/engine.h"
 #include "inferx/engine/engine_core.h"
 #include "server/serve_app.h"
@@ -63,7 +64,7 @@ TEST(ServeAppTest, FailedAssemblyReleasesInjectedComponents) {
   std::weak_ptr<Tokenizer> lifetime = tokenizer;
   auto pool = TokenizerPool::CreateForTest({std::move(tokenizer)}, 8);
   ASSERT_TRUE(pool.ok());
-  auto engine = Engine::CreateForTest(std::move(*pool), EngineCore::CreateForTest());
+  auto engine = Engine::CreateForTest(std::move(*pool), test::MakeCore());
   ASSERT_TRUE(engine.ok());
   auto config = TestConfig(kPort);
   config.server.io_threads = 0;
@@ -91,7 +92,7 @@ TEST(ServeAppTest, ListenFailureStopsWorkersAndReturnsError) {
       context, {asio::ip::address_v4::loopback(), 0});
   auto pool = FakePool();
   auto* workers = pool.get();
-  auto engine = Engine::CreateForTest(std::move(pool), EngineCore::CreateForTest());
+  auto engine = Engine::CreateForTest(std::move(pool), test::MakeCore());
   ASSERT_TRUE(engine.ok());
   auto app = ServeApp::CreateForTest(TestConfig(occupied.local_endpoint().port()),
                                      std::move(*engine));
@@ -156,8 +157,7 @@ TEST(ServeAppTest, ServesWithoutEngineAndStopsGracefully) {
 TEST(ServeAppTest, EngineFailureHookDrainsTheFrontend) {
   const std::string base = "http://127.0.0.1:" +
                            std::to_string(static_cast<int>(kPort + 1));
-  auto engine = EngineCore::CreateForTest();
-  EngineCore* engine_raw = engine.get();  // The app owns the engine.
+  auto engine = test::MakeCore(InternalError("simulated executor failure"));
   auto app = ServeApp::CreateForTest(TestConfig(kPort + 1),
                                      FakeEngine(std::move(engine)));
   ASSERT_TRUE(app.ok()) << app.status();
@@ -166,19 +166,13 @@ TEST(ServeAppTest, EngineFailureHookDrainsTheFrontend) {
   std::thread serve([&] { run_status = (*app)->Run(); });
   ASSERT_NO_FATAL_FAILURE(WaitReady(base));
 
-  // With the (stub) engine the completion routes are registered; the
-  // stub fails every submission with kError → 500 through the full
-  // handler flow.
+  // The executor fails the stream and then triggers the frontend drain.
   coro_http_client completion;
   auto failed = completion.post(base + "/v1/completions",
                                 R"({"prompt":"ab"})",
                                 coro_http::req_content_type::json);
   EXPECT_EQ(failed.status, 500);
 
-  // Fire the engine failure hook the way the engine thread will: the
-  // frontend drains and Run() returns.
-  engine_raw->FireFailureHookForTest(
-      absl::InternalError("simulated engine failure"));
   serve.join();
   EXPECT_TRUE(run_status.ok()) << run_status;
 }

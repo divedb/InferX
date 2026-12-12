@@ -42,9 +42,9 @@ void FailSession(EventStreamProducer<CompletionEvent>& producer,
 }
 
 async_simple::coro::Lazy<void> RunSession(
-    SessionResources deps, GenerationInput request,
+    std::shared_ptr<SessionResources> deps, GenerationInput request,
     EventStreamProducer<CompletionEvent> producer, TaskPoster poster) {
-  if (!deps.engine) {
+  if (!deps->core) {
     FailSession(producer, SessionFailurePhase::kEngine,
                 FailedPreconditionError("inference backend is unavailable"));
     co_return;
@@ -54,7 +54,7 @@ async_simple::coro::Lazy<void> RunSession(
                 InvalidArgumentError("generation requires a task poster"));
     co_return;
   }
-  if (auto status = ValidateInput(request, deps.vocab.max_token_id);
+  if (auto status = ValidateInput(request, deps->vocab.max_token_id);
       !status.ok()) {
     FailSession(producer, SessionFailurePhase::kEncode, std::move(status));
     co_return;
@@ -69,7 +69,7 @@ async_simple::coro::Lazy<void> RunSession(
   } else {
     job.text = std::move(request.prompt);
   }
-  auto prompt_tokens = co_await deps.tokenizers->EncodeAsync(std::move(job),
+  auto prompt_tokens = co_await deps->tokenizers->EncodeAsync(std::move(job),
                                                              poster);
   if (producer.CancellationRequested()) {
     CompletionEvent aborted;
@@ -91,24 +91,24 @@ async_simple::coro::Lazy<void> RunSession(
   }
 
   // 2. Context-length check.
-  if (deps.vocab.model_max_len > 0) {
+  if (deps->vocab.model_max_len > 0) {
     const std::int64_t needed =
         static_cast<std::int64_t>(prompt_tokens->size()) +
         static_cast<std::int64_t>(request.sampling.max_tokens);
-    if (needed > deps.vocab.model_max_len) {
+    if (needed > deps->vocab.model_max_len) {
       FailSession(
           producer, SessionFailurePhase::kContextLength,
           InvalidArgumentError("prompt (", prompt_tokens->size(),
                                " tokens) + max_tokens (",
                                request.sampling.max_tokens,
                                ") exceeds the model context length (",
-                               deps.vocab.model_max_len, ")"));
+                               deps->vocab.model_max_len, ")"));
       co_return;
     }
   }
 
   // 3. Submit to the engine.
-  auto submitted = deps.Submit(std::move(*prompt_tokens),
+  auto submitted = deps->Submit(std::move(*prompt_tokens),
                                std::move(request.sampling), std::move(poster),
                                producer);
   if (!submitted.ok()) {
@@ -118,7 +118,7 @@ async_simple::coro::Lazy<void> RunSession(
   const auto& [id, created, tokens] = *submitted;
 
   // A failed decoder must produce a terminal error before kStarted.
-  auto tokenizer = deps.tokenizers->DecodeTokenizerForCurrentThread();
+  auto tokenizer = deps->tokenizers->DecodeTokenizerForCurrentThread();
   if (!tokenizer.ok()) {
     tokens->Cancel();
     FailSession(producer, SessionFailurePhase::kEngine, tokenizer.status());
@@ -176,7 +176,7 @@ async_simple::coro::Lazy<void> RunSession(
 CompletionStream Engine::Generate(GenerationInput input, TaskPoster poster) {
   EventStreamProducer<CompletionEvent> producer{poster};
   auto stream = producer.MakeStream();
-  RunSession(Resources(), std::move(input), producer,
+  RunSession(resources_, std::move(input), producer,
              std::move(poster))
       .start([producer](async_simple::Try<void> result) mutable {
         if (result.hasError()) {

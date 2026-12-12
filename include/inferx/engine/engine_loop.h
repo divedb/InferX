@@ -121,10 +121,6 @@ class EngineLoop {
   ///        engine thread). Thread-safe.
   void SetFailureHook(std::function<void(Status)> hook);
 
-  /// \brief Test seam: fires the failure hook exactly as the engine
-  ///        thread does on a fatal error (once, from the caller).
-  void FireFailureForTest(Status status) { FireFailure(std::move(status)); }
-
   /// \brief True once a Stop command was drained.
   bool stop_requested() const { return stop_; }
 

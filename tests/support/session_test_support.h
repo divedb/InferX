@@ -1,7 +1,6 @@
 #ifndef INFERX_TESTS_SUPPORT_SESSION_TEST_SUPPORT_H_
 #define INFERX_TESTS_SUPPORT_SESSION_TEST_SUPPORT_H_
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -10,7 +9,9 @@
 #include <mutex>
 #include <utility>
 
-#include "inferx/engine/inference_service.h"
+#include "fake_tokenizer.h"
+#include "inferx/engine/engine.h"
+#include "test_core.h"
 
 namespace inferx::test {
 
@@ -40,6 +41,15 @@ class ManualPoster {
     return ready_.wait_for(lock, std::chrono::seconds(5), [this] { return !queue_.empty(); });
   }
 
+  template <typename Event>
+  bool WaitReady(EventStream<Event>& stream) {
+    while (!stream.Next().await_ready()) {
+      if (!WaitForPost()) return false;
+      Drain();
+    }
+    return true;
+  }
+
   void Drain() {
     std::deque<std::function<void()>> batch;
     {
@@ -55,31 +65,39 @@ class ManualPoster {
   std::deque<std::function<void()>> queue_;
 };
 
-// Single-session fake. The manual poster serializes Submit and delivery on
-// the test thread. Cancellation and the engine's terminal are separate steps.
-class PausedEngine final : public InferenceService {
- public:
-  RequestId AllocateId() override { return 1; }
+inline std::unique_ptr<Engine> MakeEngine(
+    std::unique_ptr<EngineCore> core = MakeCore(), std::size_t limit = 8,
+    std::shared_ptr<Tokenizer> tokenizer = std::make_shared<FakeTokenizer>()) {
+  auto pool = TokenizerPool::CreateForTest({std::move(tokenizer)}, limit);
+  return Engine::CreateForTest(std::move(pool).value(), std::move(core)).value();
+}
 
-  StatusOr<RequestStream> Submit(Request request,
-                                 TaskPoster poster) override {
-    submitted = request.GetRequestId();
-    max_tokens = request.MaxNewTokens();
-    if (on_submit) on_submit();
-    producer = RequestStreamProducer(std::move(poster));
-    producer.SetAbortHook([flag = cancelled] { *flag = true; });
-    return producer.MakeStream();
+// No worker races these assertions: tests decide when to drain the queue.
+struct PausedSession {
+  explicit PausedSession(std::size_t limit = 8) {
+    auto pool = TokenizerPool::CreateForTest({std::make_shared<FakeTokenizer>()}, limit);
+    tokenizers = pool->get();
+    engine = Engine::CreateForTest(std::move(*pool), ManualCore(queue)).value();
   }
 
-  void Cancel(RequestId id) override {
-    if (id == submitted) *cancelled = true;
+  void DrainCommands() {
+    queue->DrainTo([this](EngineCommand& command) {
+      if (auto* submit = std::get_if<SubmitCommand>(&command)) {
+        submitted = submit->request.GetRequestId();
+        max_tokens = submit->request.MaxNewTokens();
+        producer = submit->producer;
+      } else if (auto* cancel = std::get_if<CancelCommand>(&command)) {
+        if (cancel->id == submitted) cancelled = true;
+      }
+    });
   }
 
-  std::function<void()> on_submit;
+  std::unique_ptr<Engine> engine;
+  EngineCommandQueue* queue;
+  TokenizerPool* tokenizers;
   RequestId submitted = 0;
   int max_tokens = 0;
-  std::shared_ptr<std::atomic<bool>> cancelled =
-      std::make_shared<std::atomic<bool>>(false);
+  bool cancelled = false;
   RequestStreamProducer producer;
 };
 

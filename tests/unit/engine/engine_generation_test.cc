@@ -6,7 +6,6 @@
 #include <utility>
 #include <vector>
 
-#include "fake_engine.h"
 #include "fake_tokenizer.h"
 #include "inferx/engine/engine.h"
 #include "inferx/engine/engine_core.h"
@@ -16,27 +15,8 @@ namespace inferx {
 namespace {
 
 using test::ManualPoster;
-using test::PausedEngine;
-
-std::unique_ptr<Engine> MakeEngine(
-    std::unique_ptr<InferenceService> backend =
-        std::make_unique<FakeInferenceService>(std::vector<TokenId>{97, 98}),
-    std::size_t limit = 8,
-    std::shared_ptr<Tokenizer> tokenizer = std::make_shared<FakeTokenizer>()) {
-  auto pool = TokenizerPool::CreateForTest({std::move(tokenizer)}, limit);
-  return Engine::CreateForTest(std::move(pool).value(), std::move(backend)).value();
-}
-
-struct PausedSession {
-  explicit PausedSession(std::size_t limit = 8) {
-    auto fake = std::make_unique<PausedEngine>();
-    backend = fake.get();
-    engine = MakeEngine(std::move(fake), limit);
-  }
-
-  PausedEngine* backend;
-  std::unique_ptr<Engine> engine;
-};
+using test::MakeEngine;
+using test::PausedSession;
 
 GenerationInput PlainPrompt(std::string prompt) {
   GenerationInput request;
@@ -95,14 +75,18 @@ SessionOutcome RunSession(Engine& engine, GenerationInput input,
 TEST(EngineGenerationTest, DecoderFailureCancelsBeforeStarted) {
   ManualPoster poster;
   PausedSession session;
-  // Shut down after encoding, just before lazy decoder initialization.
-  session.backend->on_submit = [&] { session.engine->RequestStop(); };
-  auto outcome = RunSession(*session.engine, PlainPrompt("ab"), &poster);
-  EXPECT_TRUE(session.backend->cancelled->load());
-  EXPECT_FALSE(outcome.got_started);
-  ASSERT_TRUE(outcome.saw_terminal);
-  EXPECT_EQ(outcome.terminal.failure, SessionFailurePhase::kEngine);
-  EXPECT_EQ(outcome.terminal.error.code(), absl::StatusCode::kFailedPrecondition);
+  auto stream = session.engine->Generate(PlainPrompt("ab"), poster.poster());
+  ASSERT_TRUE(poster.WaitForPost());
+  session.tokenizers->RequestStop();
+  poster.Drain();
+  session.DrainCommands();
+  EXPECT_TRUE(session.cancelled);
+  ASSERT_TRUE(stream.Next().await_ready());
+  auto terminal = stream.Next().await_resume();
+  ASSERT_TRUE(terminal);
+  EXPECT_EQ(terminal->kind, CompletionEvent::Kind::kTerminal);
+  EXPECT_EQ(terminal->failure, SessionFailurePhase::kEngine);
+  EXPECT_EQ(terminal->error.code(), absl::StatusCode::kFailedPrecondition);
 }
 
 TEST(EngineGenerationTest, CancellationBeforeEncodeResumesSkipsSubmission) {
@@ -113,7 +97,8 @@ TEST(EngineGenerationTest, CancellationBeforeEncodeResumesSkipsSubmission) {
   stream.Cancel();
   poster.Drain();
 
-  EXPECT_EQ(session.backend->submitted, 0u);
+  session.DrainCommands();
+  EXPECT_EQ(session.submitted, 0u);
   ASSERT_TRUE(stream.Next().await_ready());
   auto terminal = stream.Next().await_resume();
   ASSERT_TRUE(terminal);
@@ -122,28 +107,29 @@ TEST(EngineGenerationTest, CancellationBeforeEncodeResumesSkipsSubmission) {
   EXPECT_TRUE(stream.finished());
 }
 
-TEST(EngineGenerationTest, CancellationDuringSubmitOrAfterFirstBatch) {
-  for (bool during_submit : {true, false}) {
-    SCOPED_TRACE(during_submit ? "inside Submit" : "after first batch");
+TEST(EngineGenerationTest, CancellationWhileQueuedOrAfterFirstBatch) {
+  for (bool while_queued : {true, false}) {
+    SCOPED_TRACE(while_queued ? "while queued" : "after first batch");
     ManualPoster poster;
     PausedSession session;
     auto stream = session.engine->Generate(PlainPrompt("ab"), poster.poster());
-    if (during_submit) session.backend->on_submit = [&] { stream.Cancel(); };
     ASSERT_TRUE(poster.WaitForPost());
     poster.Drain();
 
-    ASSERT_EQ(session.backend->submitted, 1u);
+    if (while_queued) stream.Cancel();
+    session.DrainCommands();
+    ASSERT_EQ(session.submitted, 1u);
     ASSERT_TRUE(stream.Next().await_ready());
     auto started = stream.Next().await_resume();
     ASSERT_TRUE(started);
     EXPECT_EQ(started->kind, CompletionEvent::Kind::kStarted);
-    EXPECT_EQ(session.backend->cancelled->load(), during_submit);
+    EXPECT_EQ(session.cancelled, while_queued);
     EXPECT_FALSE(stream.Next().await_ready());
 
-    if (!during_submit) {
+    if (!while_queued) {
       StreamEvent batch;
       batch.tokens = {97, 98};
-      session.backend->producer.Push(std::move(batch));
+      session.producer.Push(std::move(batch));
       poster.Drain();
       ASSERT_TRUE(stream.Next().await_ready());
       auto delta = stream.Next().await_resume();
@@ -152,21 +138,22 @@ TEST(EngineGenerationTest, CancellationDuringSubmitOrAfterFirstBatch) {
       EXPECT_EQ(delta->text_delta, "ab");
       stream.Cancel();
     }
-    EXPECT_TRUE(session.backend->cancelled->load());
+    session.DrainCommands();
+    EXPECT_TRUE(session.cancelled);
     EXPECT_FALSE(stream.Next().await_ready());
 
     StreamEvent aborted;
     aborted.terminal = true;
     aborted.reason = FinishReason::kAborted;
     aborted.num_prompt_tokens = 2;
-    session.backend->producer.Push(std::move(aborted));
+    session.producer.Push(std::move(aborted));
     poster.Drain();
     ASSERT_TRUE(stream.Next().await_ready());
     auto terminal = stream.Next().await_resume();
     ASSERT_TRUE(terminal);
     EXPECT_EQ(terminal->kind, CompletionEvent::Kind::kTerminal);
     EXPECT_EQ(terminal->reason, FinishReason::kAborted);
-    EXPECT_EQ(terminal->completion_tokens, during_submit ? 0u : 2u);
+    EXPECT_EQ(terminal->completion_tokens, while_queued ? 0u : 2u);
     EXPECT_TRUE(stream.finished());
   }
 }
@@ -196,32 +183,32 @@ TEST(EngineGenerationTest, FullEncodeQueueFailsBeforeSubmission) {
 
   auto outcome = RunSession(*session.engine, PlainPrompt("ab"), &poster);
   EXPECT_FALSE(outcome.got_started);
-  EXPECT_EQ(session.backend->submitted, 0u);
+  session.DrainCommands();
+  EXPECT_EQ(session.submitted, 0u);
   ASSERT_TRUE(outcome.saw_terminal);
   EXPECT_EQ(outcome.terminal.failure, SessionFailurePhase::kEncode);
   EXPECT_EQ(outcome.terminal.error.code(), absl::StatusCode::kResourceExhausted);
 }
 
 TEST(EngineGenerationTest, EngineFailureSurfacesAsTerminal) {
-  auto session = MakeEngine(EngineCore::CreateForTest());
+  auto session = MakeEngine(test::MakeCore(UnimplementedError("executor failed")));
   ManualPoster poster;
 
   SessionOutcome outcome = RunSession(*session, PlainPrompt("ab"), &poster);
 
-  EXPECT_TRUE(outcome.got_started);  // Submit succeeded (stub stream).
+  EXPECT_TRUE(outcome.got_started);
   EXPECT_TRUE(outcome.text.empty());
   ASSERT_TRUE(outcome.saw_terminal);
   EXPECT_EQ(outcome.terminal.failure, SessionFailurePhase::kEngine);
   EXPECT_EQ(outcome.terminal.error.code(),
             absl::StatusCode::kUnimplemented);
-  EXPECT_EQ(outcome.terminal.prompt_tokens, 2u);
+  EXPECT_EQ(outcome.terminal.error.message(), "executor failed");
 }
 
 TEST(EngineGenerationTest, ChatAndPlainTextUseDifferentSpecialTokenOptions) {
   ManualPoster poster;
   auto tokenizer = std::make_shared<FakeTokenizer>();
-  auto engine = MakeEngine(std::make_unique<FakeInferenceService>(
-                               std::vector<TokenId>{97, 98}), 8, tokenizer);
+  auto engine = MakeEngine(test::MakeCore(), 8, tokenizer);
   auto plain = RunSession(*engine, PlainPrompt("ab"), &poster);
   GenerationInput input;
   input.messages_json = R"([{"role":"user","content":"Hello"}])";
@@ -264,19 +251,14 @@ TEST(EngineGenerationTest, RejectsInvalidInputsBeforeSubmission) {
   ASSERT_TRUE(stream.Next().await_ready());
   EXPECT_EQ(stream.Next().await_resume()->error.code(),
             absl::StatusCode::kInvalidArgument);
-  EXPECT_EQ(session.backend->submitted, 0u);
+  session.DrainCommands();
+  EXPECT_EQ(session.submitted, 0u);
 }
 
 TEST(EngineGenerationTest, SubmissionRefusalIsTheFirstAndOnlyEvent) {
-  class RefusingBackend final : public FakeInferenceService {
-   public:
-    RefusingBackend() : FakeInferenceService({}) {}
-    StatusOr<RequestStream> Submit(Request, TaskPoster) override {
-      return ResourceExhaustedError("queue full");
-    }
-  };
   ManualPoster poster;
-  auto engine = MakeEngine(std::make_unique<RefusingBackend>());
+  EngineCommandQueue* queue;
+  auto engine = MakeEngine(test::ManualCore(queue, 0));
   auto result = RunSession(*engine, PlainPrompt("ab"), &poster);
   EXPECT_FALSE(result.got_started);
   EXPECT_EQ(result.terminal.failure, SessionFailurePhase::kEngine);
@@ -315,19 +297,20 @@ TEST(EngineGenerationTest, EmptyOutputAndSplitUtf8WithTrailingFlush) {
     poster.Drain();
     ASSERT_TRUE(stream.Next().await_ready());
     ASSERT_EQ(stream.Next().await_resume()->kind, CompletionEvent::Kind::kStarted);
+    session.DrainCommands();
     if (!empty) {
       // The euro sign spans two batches. The final lead byte needs Flush.
       StreamEvent first;
       first.tokens = {97, 0xe2};
-      session.backend->producer.Push(std::move(first));
+      session.producer.Push(std::move(first));
       StreamEvent second;
       second.tokens = {0x82, 0xac, 0xe2};
-      session.backend->producer.Push(std::move(second));
+      session.producer.Push(std::move(second));
     }
     StreamEvent done;
     done.terminal = true;
     done.reason = FinishReason::kLengthCapped;
-    session.backend->producer.Push(std::move(done));
+    session.producer.Push(std::move(done));
     poster.Drain();
     std::vector<std::string> deltas;
     while (!stream.finished()) {
@@ -360,11 +343,12 @@ TEST(EngineGenerationTest, DroppingStreamAbortsLiveBackend) {
     ASSERT_TRUE(stream.Next().await_ready());
     ASSERT_EQ(stream.Next().await_resume()->kind, CompletionEvent::Kind::kStarted);
   }
-  EXPECT_TRUE(session.backend->cancelled->load());
+  session.DrainCommands();
+  EXPECT_TRUE(session.cancelled);
   StreamEvent done;
   done.terminal = true;
   done.reason = FinishReason::kAborted;
-  session.backend->producer.Push(std::move(done));
+  session.producer.Push(std::move(done));
   poster.Drain();
 }
 

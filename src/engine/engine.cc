@@ -8,21 +8,6 @@
 
 namespace inferx {
 
-class Engine::Impl {
- public:
-  Impl(std::unique_ptr<TokenizerPool> pool,
-       std::unique_ptr<InferenceService> backend)
-      : core(dynamic_cast<EngineCore*>(backend.get())),
-        resources{std::move(pool), std::move(backend), {}} {
-    resources.vocab = resources.tokenizers->vocab_info();
-  }
-
-  // Only EngineCore owns a loop. Injected inference fakes have no lifecycle.
-  EngineCore* const core;
-  SessionResources resources;
-  std::once_flag joined;
-};
-
 StatusOr<std::unique_ptr<Engine>> Engine::Create(
     const ModelConfig& model, const CacheConfig& cache,
     const SchedulerConfig& scheduler, const ExecutionConfig& execution,
@@ -43,7 +28,7 @@ StatusOr<std::unique_ptr<Engine>> Engine::Create(
 
 StatusOr<std::unique_ptr<Engine>> Engine::CreateForTest(
     std::unique_ptr<TokenizerPool> tokenizers,
-    std::unique_ptr<InferenceService> backend) {
+    std::unique_ptr<EngineCore> backend) {
   if (!tokenizers) {
     return InvalidArgumentError("Engine: tokenizer pool is required");
   }
@@ -52,46 +37,48 @@ StatusOr<std::unique_ptr<Engine>> Engine::CreateForTest(
 }
 
 Engine::Engine(std::unique_ptr<TokenizerPool> tokenizers,
-               std::unique_ptr<InferenceService> backend)
-    : impl_(std::make_unique<Impl>(std::move(tokenizers), std::move(backend))) {}
+               std::unique_ptr<EngineCore> backend)
+    : resources_(std::make_shared<SessionResources>(
+          std::move(tokenizers), std::move(backend))) {}
 
 Engine::~Engine() {
   RequestStop();
   WaitStopped();
 }
 
-SessionResources Engine::Resources() const { return impl_->resources; }
+bool Engine::HasInference() const { return resources_->core != nullptr; }
 
-bool Engine::HasInference() const { return impl_->resources.engine != nullptr; }
-
-VocabInfo Engine::vocab_info() const { return impl_->resources.vocab; }
+VocabInfo Engine::vocab_info() const { return resources_->vocab; }
 
 EncodeAwaitable Engine::EncodeAsync(EncodeJob job, TaskPoster poster) {
-  return impl_->resources.tokenizers->EncodeAsync(std::move(job),
-                                                  std::move(poster));
+  return resources_->tokenizers->EncodeAsync(std::move(job), std::move(poster));
 }
 
 StatusOr<std::string> Engine::Decode(std::span<const TokenId> ids,
                                      bool skip_special_tokens) {
   INFERX_ASSIGN_OR_RETURN(
       auto tokenizer,
-      impl_->resources.tokenizers->DecodeTokenizerForCurrentThread());
+      resources_->tokenizers->DecodeTokenizerForCurrentThread());
   return tokenizer->Decode(ids, skip_special_tokens);
 }
 
+void Engine::Cancel(RequestId id) {
+  if (resources_->core) resources_->core->Cancel(id);
+}
+
 void Engine::SetFailureHook(std::function<void(Status)> hook) {
-  if (impl_->core) impl_->core->SetFailureHook(std::move(hook));
+  if (resources_->core) resources_->core->SetFailureHook(std::move(hook));
 }
 
 void Engine::RequestStop() {
-  impl_->resources.tokenizers->RequestStop();
-  if (impl_->core) impl_->core->RequestStop();
+  resources_->tokenizers->RequestStop();
+  if (resources_->core) resources_->core->RequestStop();
 }
 
 void Engine::WaitStopped() {
-  std::call_once(impl_->joined, [this] {
-    impl_->resources.tokenizers->WaitStopped();
-    if (impl_->core) impl_->core->WaitStopped();
+  std::call_once(resources_->joined, [this] {
+    resources_->tokenizers->WaitStopped();
+    if (resources_->core) resources_->core->WaitStopped();
   });
 }
 

@@ -39,9 +39,9 @@ sequenceDiagram
         S-->>H: kTerminal(kAborted)，跳过提交
     end
     S->>S: prompt_tokens+max_tokens ≤ model_max_len?<br/>否则 kContextLength → 400
-    S->>S: AllocateId，移动 prompt 和采样参数构造 Request
-    S->>Q: engine->Submit(std::move(request), poster)<br/>= Push SubmitCommand (唤醒引擎线程)
-    Q-->>S: RequestStream (engine->Next() 的消费端)
+    S->>S: 从 Engine 共享原子计数器获取非零 ID，移动 prompt 和采样参数构造 Request
+    S->>Q: EngineCore::Submit(std::move(request), poster)<br/>= Push SubmitCommand (唤醒引擎线程)
+    Q-->>S: RequestStream（通过 Next() 消费）
     S->>S: 获取当前调用线程的解码器
     break 解码器初始化失败
         S->>P: Cancel()

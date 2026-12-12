@@ -24,7 +24,7 @@ struct SubmitCommand {
 struct CancelCommand {
   RequestId id = 0;
   // Stream cancellation must match the registered consumer. Explicit
-  // InferenceService::Cancel calls target the ID unconditionally.
+  // Engine::Cancel calls target the ID unconditionally.
   bool from_stream = false;
 };
 

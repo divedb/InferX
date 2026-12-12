@@ -9,9 +9,11 @@ set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
-# Suites register themselves next to their sources; each call goes through
-# the inferx_add_test helper (cmake/InferxHelpers.cmake). Server tests
-# (mock engine, boundary checks) live in tests/server per §2.1.
+# CPU execution and queue controls shared by engine and HTTP tests.
+add_library(inferx_test_core STATIC support/test_core.cc)
+target_include_directories(inferx_test_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/support)
+target_link_libraries(inferx_test_core PUBLIC inferx::engine)
+
 add_subdirectory(unit)
 add_subdirectory(integration)
 add_subdirectory(regression)

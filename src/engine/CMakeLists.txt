@@ -29,7 +29,6 @@ inferx_add_library(
     absl::status
     absl::statusor
     absl::strings
-    absl::strings
     absl::synchronization
   PRIVATE_DEPS inferx::async_simple
 )

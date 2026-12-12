@@ -23,7 +23,7 @@ alive while suspended. `Engine` owns the tokenizer pool and the backend.
                                  EncodeAsync(job, poster) ──► tokenizer
                                  ◄── poster.post(resume)      pool workers
                              context-length check
-                             engine_stream = engine->Submit(...)
+                             engine_stream = core->Submit(...)
                              push kStarted (handler commits SSE headers)
                              while (engine event) ──────────►  scheduler,
                                  detokenize batch                  decode
@@ -162,21 +162,19 @@ and `Decode`. The caller supplies a TaskPoster for encoding and keeps
 its event loop alive until posted continuations finish. `WaitStopped`
 joins the pool and backend workers. It cannot drive the caller's loop.
 
-The generation and embedding coroutines copy `SessionResources`
-into their coroutine frames to retain the pool and backend while suspended.
+Generation and embedding coroutines retain the same `SessionResources`
+object to keep the pool and backend alive while suspended.
 `request_stream.h` defines `StreamEvent` and
 aliases the generic delivery machinery — `EventStream`/
 `EventStreamProducer` in `inferx/core/event_stream.h` — into
 `RequestStream`. `SessionResources::Submit` constructs a move-only `Request` after encoding
-and transfers ownership to `InferenceService::Submit`.
+and transfers ownership to `EngineCore::Submit`.
 
 ```cpp
-class InferenceService {              // the engine's client API
+class EngineCore {
  public:
-  virtual RequestId AllocateId() = 0;
-  virtual StatusOr<RequestStream> Submit(Request request,
-                                         TaskPoster poster) = 0;
-  virtual void Cancel(RequestId id) = 0;
+  StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
+  void Cancel(RequestId id);
 };
 
 class RequestStream {
@@ -187,12 +185,9 @@ class RequestStream {
 };
 ```
 
-`EngineCore` (`include/inferx/engine/engine_core.h`,
-`src/engine/engine_core.cc`) is the in-process implementation: a
-background engine thread running the scheduler loop plus the
-submit/cancel surface above, plus owner-side lifecycle
-(`Create/SetFailureHook/RequestStop/WaitStopped`). The session assigns the ID with
-`AllocateId()` and moves the prompt and sampling parameters into `Request`.
+Each `Engine` owns one atomic ID counter shared by generation and embedding.
+The first ID is 1. The session obtains an ID after encoding and validation,
+then moves the prompt and sampling parameters into `Request`.
 The constructor records the steady-clock time unless given a nonzero
 timestamp. The caller relinquishes all views on submission. The queue
 moves the same request into the scheduler on the engine thread.
@@ -213,13 +208,13 @@ moves the same request into the scheduler on the engine thread.
 - `Cancel()` enqueues one `CancelCommand` through a weak queue reference.
   If the scheduler aborts the request, the stream delivers `kAborted`.
   A previously queued terminal wins, even before the consumer reads it.
-- **This is the process-boundary candidate**: the Submit/RequestStream
-  API is complete enough that the engine could move behind an IPC/RPC
-  implementation without touching the HTTP layer. In-process threads are
-  the current choice — C++ gains nothing from process isolation here and
-  would pay per-batch serialization.
-Production `EngineCore` runs the scheduler and model runner.
-`EngineCore::CreateForTest()` provides the immediate error stub.
+
+`EngineCore` owns the worker thread, `EngineLoop` and the production
+`ModelRunner`. Tests pass a concrete core to `Engine::CreateForTest`.
+`test::MakeCore` uses CPU attention and a deterministic step executor with
+the production scheduler, cancellation queue and output processor. For
+precise timing or payloads the runner cannot produce, tests drive the
+same command queue manually or with a scripted consumer.
 
 ---
 
@@ -329,7 +324,7 @@ no HTTP or coroutine library dependency.
 1. Validate the input choice, sampling parameters and token ID bounds.
    Render the chat template or encode plain text on the tokenizer pool.
 2. Check the prompt length plus output budget against the context limit.
-3. Allocate an ID from the same backend used by `Engine::Embed`.
+3. Allocate a nonzero ID from the same counter used by `Engine::Embed`.
    Move the prompt tokens and sampling parameters into a single `Request`
    and submit it to the backend.
 4. Connect stream cancellation to the backend stream. Resolve the decoder
@@ -414,7 +409,7 @@ timeouts remain pending (§14).
 - Endpoint handlers run on the connection's IO loop. `ServerState` uses
   one mutex for admission and drain accounting. Cancellation callbacks
   run outside that mutex and schedule socket work on the IO loop.
-- `HttpServer::Shutdown`, `InferenceService` methods:
+- `HttpServer::Shutdown`, `Engine::Cancel` and `EngineCore::Submit`:
   thread-safe.
 
 ---
@@ -514,8 +509,7 @@ include/inferx/engine/
   engine.h                      // creation, tokenization and lifecycle
   session_types.h               // generation and embedding input and output
   request_stream.h              // engine token events
-  inference_service.h           // submission boundary
-  engine_core.h                 // in-process engine
+  engine_core.h                 // submission and worker lifecycle
 src/engine/
   generation.cc                 // Engine::Generate
   embedding.cc                  // Engine::Embed
@@ -578,7 +572,7 @@ dependency-direction rules) is final.
 |---|---|
 | A | `HttpServer` takes `(ServerConfig, Router, ServerState&)` by constructor injection — single-phase init, no separate Mount step. |
 | B | Endpoint handlers are `HttpHandler` subclasses (`XxxHttpHandler`) keeping coro_http native types; no HttpContext abstraction (framework confinement via directory layout + pimpl instead). |
-| C/E | The serving core constructs `inferx::Request` and moves it into `InferenceService::Submit`. Only the engine thread mutates it after submission. |
+| C/E | The serving core constructs `inferx::Request` and moves it into `EngineCore::Submit`. Only the engine thread mutates it after submission. |
 | D | The composition root is `ServeApp` (`src/server/serve_app.{h,cc}`): `Create(ServeConfig) → StatusOr<unique_ptr<ServeApp>>`, `Run()`, `RequestShutdown()`. |
 | F | With no engine configured, completion/embedding routes are not registered (404). The interim 503 disappears in Step 3. |
 
@@ -592,8 +586,7 @@ dependency-direction rules) is final.
 | `XxxHttpHandler` | one endpoint: validate, admit, start session, render events and handle failed writes | session internals, engine types |
 | `ServerState` | inflight count, `BeginDrain()`, RAII `Guard` | — |
 | `Engine::Generate` / `Engine::Embed` | encoding, submission, token delivery, detokenization and usage | HTTP/protocol types |
-| `InferenceService` | the engine's client API (`include/inferx/engine`): `Submit`/`Cancel`/id minting; stats join with the engine integration | HTTP types |
-| `EngineCore` (implements `InferenceService`) | engine thread + Scheduler/ModelRunner loop; `RequestId → RequestStream` routing; Abort forwarding; backpressure; failure hook | HTTP/protocol formatting |
+| `EngineCore` | engine thread + Scheduler/ModelRunner loop; `RequestId → RequestStream` routing; Abort forwarding; backpressure; failure hook | HTTP/protocol formatting |
 | `TokenizerPool` | unchanged (§3) | — |
 | `openai_format` | unchanged (pure parse/format) | — |
 
@@ -611,17 +604,11 @@ class ServerState {
                                       // endpoints) or ungated (tracked)
 };
 
-// include/inferx/engine/inference_service.h — framework-free
-// (landed Step 3; relocated to the engine layer in Step 4.5)
-class InferenceService {
+// include/inferx/engine/engine_core.h
+class EngineCore {
  public:
-  virtual ~InferenceService() = default;
-  virtual RequestId AllocateId() = 0;
-  virtual StatusOr<RequestStream> Submit(Request request,
-                                         TaskPoster poster) = 0;
-  virtual void Cancel(RequestId id) = 0;    // idempotent
-  // Engine stats/health surface lands with the engine integration
-  // (Step 5), when real scheduler counters exist to report.
+  StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
+  void Cancel(RequestId id);
 };
 
 // src/server/http/http_handler.h
@@ -660,6 +647,7 @@ class Engine {
  public:
   CompletionStream Generate(GenerationInput, TaskPoster);
   EmbeddingStream Embed(EmbeddingInput, TaskPoster);
+  void Cancel(RequestId);
 };
 
 // src/server/serve_app.h (landed, Step 4; also CreateForTest over
@@ -702,7 +690,7 @@ ModelRunner stay oblivious to the serving stack.
 |---|---|
 | Create | handler assembles `GenerationInput`/`EmbeddingInput` (protocol → domain) |
 | Session | `Engine::Generate` — encode, context check, id, submit, and the token pump as one coroutine |
-| Submit | `InferenceService::Submit` — engine-side admission (shutting down → `FailedPrecondition`; queue full → `ResourceExhausted`), registers the stream |
+| Submit | `EngineCore::Submit` — engine-side admission (shutting down → `FailedPrecondition`; queue full → `ResourceExhausted`), registers the stream |
 | Execute | engine thread (Scheduler + ModelRunner); invisible to the server |
 | Cancel | handler (failed write) → session cancellation → `RequestStream::Cancel` → `CancelCommand` → `Scheduler::AbortRequests` |
 | Complete | Scheduler decides → engine thread `PopFinished` → terminal event → handler writes final frames |
@@ -833,7 +821,7 @@ is unchanged unless stated, and this document is updated with it.
   model supports it").
 - Engine metrics export: `/metrics` reports HTTP inflight only today;
   `SchedulerStats` has no path to the endpoint (the stats/health
-  surface joins `InferenceService` with the engine integration).
+  surface belongs to the engine).
 - Legacy test files exist on disk but are not registered in
   `tests/server/CMakeLists.txt` (`openai_protocol_test`,
   `detokenizer_test`, `request_session_test`, `http/sse_sink_test`);

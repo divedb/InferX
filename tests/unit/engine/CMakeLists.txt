@@ -2,29 +2,14 @@
 # model_runner_graph_gpu_test shares the models test fixture header.
 include_directories(${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests/unit/models)
 
-inferx_add_test(
-  NAME engine_test
-  SRCS engine_test.cc
-  DEPS inferx::engine
-  LABELS unit
-)
-target_include_directories(inferx_engine_test PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
-
-inferx_add_test(
-  NAME engine_generation_test
-  SRCS engine_generation_test.cc
-  DEPS inferx::engine
-  LABELS unit
-)
-target_include_directories(inferx_engine_generation_test PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
-
-inferx_add_test(
-  NAME engine_embedding_test
-  SRCS engine_embedding_test.cc
-  DEPS inferx::engine
-  LABELS unit
-)
-target_include_directories(inferx_engine_embedding_test PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+foreach(test_name IN ITEMS engine engine_core engine_generation engine_embedding)
+  inferx_add_test(
+    NAME ${test_name}_test
+    SRCS ${test_name}_test.cc
+    DEPS inferx::engine inferx_test_core
+    LABELS unit
+  )
+endforeach()
 
 inferx_add_test(
   NAME session_types_test

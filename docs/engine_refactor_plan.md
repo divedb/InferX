@@ -1,6 +1,6 @@
 # InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
 
-Step 0–8 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 9–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+Step 0–9 已完成，见[基线报告](engine_refactor_baseline.md)和下方验证记录。Step 10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
 
 ## 目标与边界
 
@@ -192,10 +192,10 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 
 ### Step 9 · 删除旧抽象和临时适配
 
-- [ ] 先用 tests/unit/engine/engine_loop_test.cc 中的可控执行器模式以及当前 FakeTokenizer 装配测试 Engine。增加仅测试用的创建入口，使用生产队列、取消和终态逻辑，替换 tests/server/fake_engine.h。确保 CreateForTest 和故障注入仍能覆盖原场景。
-- [ ] 移除 EngineCore 对 InferenceService 的继承、AllocateId、旧 override 和旧接口匹配测试。确认 ID 分配器在 Engine 内，外部即使不使用 HTTP 也能安全并发提交。
-- [ ] 删除 inference_service.h、completion_service.*、embedding_service.* 及过渡别名。迁移 completion_service_test 为 engine_generation_test，保留 HTTP 协议与准入测试。更新 tests/server 和 tests/unit/engine 的 CMake 注册。
-- [ ] 清理旧前置声明、过期注释和多余链接依赖。保留 inferx_assert_not_linked 对 engine/tokenizer → server 的约束。确认公共 API 的下游调用方已迁移，并在变更说明中列出破坏性变更。
+- [x] 先用 tests/unit/engine/engine_loop_test.cc 中的可控执行器模式以及当前 FakeTokenizer 装配测试 Engine。增加仅测试用的创建入口，使用生产队列、取消和终态逻辑，替换 tests/server/fake_engine.h。确保 CreateForTest 和故障注入仍能覆盖原场景。
+- [x] 移除 EngineCore 对 InferenceService 的继承、AllocateId、旧 override 和旧接口匹配测试。确认 ID 分配器在 Engine 内，外部即使不使用 HTTP 也能安全并发提交。
+- [x] 删除 inference_service.h、completion_service.*、embedding_service.* 及过渡别名。迁移 completion_service_test 为 engine_generation_test，保留 HTTP 协议与准入测试。更新 tests/server 和 tests/unit/engine 的 CMake 注册。
+- [x] 清理旧前置声明、过期注释和多余链接依赖。保留 inferx_assert_not_linked 对 engine/tokenizer → server 的约束。确认公共 API 的下游调用方已迁移，并在变更说明中列出破坏性变更。
 
 **验收**：以下搜索应无匹配。再用 CTest 清单确认旧测试有对应的新测试，避免删除测试后出现虚假的通过率。
 
@@ -203,6 +203,23 @@ StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
 rg -n 'GenerateRequest|InferenceService|CompletionService|EmbeddingService|inference_service\.h|completion_service\.h|embedding_service\.h' include src tests
 rg -n 'server/|cinatra|coro_io' include/inferx/{engine,tokenizer} src/{engine,tokenizer} -g '*.h' -g '*.cc'
 ```
+
+**验证记录**（2026-12-12）
+
+- 两项源码搜索均无匹配。CTest 共注册 59 项，engine_core_test 已从 tests/server 移至 tests/unit/engine，链接命令中无 inferx_server。旧接口匹配测试已删除，ID 分配和取消覆盖移入 engine_test。
+- 默认测试使用 CPU 执行器与真实调度循环。精确控制时序、模拟多 token 批次和注入 embedding 向量的测试直接驱动生产命令队列。5 组引擎测试各连续通过 20 轮，包括 16 个并发生成和 embedding 会话的 ID 检查。
+- Release 构建及 21 项回归测试通过。Qwen3-0.6B 的 5 次生成各完成 64 tokens，断连后 50 ms 采样时引擎活跃数和 HTTP 在途数均为 0。当前模型后端仍未提供 embedding，HTTP 按原行为返回 500。
+
+**C++ 接口变更说明**
+
+| 已移除或更改的接口 | 迁移方式 |
+|---|---|
+| `inferx/engine/inference_service.h`、`InferenceService` 及其派生类 | 应用改用 `inferx/engine/engine.h` 的 `Engine::Generate` 和 `Engine::Embed`。底层 token 提交使用具体的 `EngineCore::Submit(Request, TaskPoster)`。 |
+| `EngineCore::AllocateId()` | 同一 Engine 的生成和 embedding 会话共享原子计数器。生成请求从 kStarted 读取 ID，embedding 从终态读取。拿到 ID 前可取消流，拿到后也可调用 `Engine::Cancel(id)`。 |
+| `Engine::CreateForTest` 的后端参数 | 传入 `std::unique_ptr<EngineCore>`，仅分词模式传入 `nullptr`。 |
+| 无参数的 `EngineCore::CreateForTest()`、手动触发故障的测试钩子和旧 fake | 测试链接 `inferx_test_core`，使用 `test::MakeCore()`。传入错误状态可让执行器失败，走引擎真实的终态与故障通知路径。 |
+
+以上变更涉及 C++ 源码和对象布局，外部调用方需要重新编译。HTTP 路由与响应格式保持不变。
 
 ### Step 10 · 全量回归与文档同步
 

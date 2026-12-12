@@ -17,9 +17,9 @@ void FailSession(EventStreamProducer<EmbeddingEvent>& producer,
 }
 
 async_simple::coro::Lazy<void> RunSession(
-    SessionResources deps, EmbeddingInput request,
+    std::shared_ptr<SessionResources> deps, EmbeddingInput request,
     EventStreamProducer<EmbeddingEvent> producer, TaskPoster poster) {
-  if (!deps.engine) {
+  if (!deps->core) {
     FailSession(producer, SessionFailurePhase::kEngine,
                 FailedPreconditionError("inference backend is unavailable"));
     co_return;
@@ -33,7 +33,7 @@ async_simple::coro::Lazy<void> RunSession(
   // 1. Encode.
   EncodeJob job;
   job.text = std::move(request.prompt);
-  auto prompt_tokens = co_await deps.tokenizers->EncodeAsync(std::move(job),
+  auto prompt_tokens = co_await deps->tokenizers->EncodeAsync(std::move(job),
                                                              poster);
   if (producer.CancellationRequested()) {
     FailSession(producer, SessionFailurePhase::kEngine,
@@ -50,7 +50,7 @@ async_simple::coro::Lazy<void> RunSession(
   // prompt-only embedding inference.
   sampling::SamplingParams params;
   params.max_tokens = 1;
-  auto submitted = deps.Submit(std::move(*prompt_tokens), std::move(params),
+  auto submitted = deps->Submit(std::move(*prompt_tokens), std::move(params),
                                std::move(poster), producer);
   if (!submitted.ok()) {
     FailSession(producer, SessionFailurePhase::kEngine, submitted.status());
@@ -87,7 +87,7 @@ async_simple::coro::Lazy<void> RunSession(
 EmbeddingStream Engine::Embed(EmbeddingInput input, TaskPoster poster) {
   EventStreamProducer<EmbeddingEvent> producer{poster};
   auto stream = producer.MakeStream();
-  RunSession(Resources(), std::move(input), producer, std::move(poster))
+  RunSession(resources_, std::move(input), producer, std::move(poster))
       .start([producer](async_simple::Try<void> result) mutable {
         if (result.hasError()) {
           FailSession(producer, SessionFailurePhase::kEngine,

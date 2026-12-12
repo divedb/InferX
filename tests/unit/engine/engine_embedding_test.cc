@@ -5,7 +5,6 @@
 #include <utility>
 #include <vector>
 
-#include "fake_engine.h"
 #include "fake_tokenizer.h"
 #include "inferx/engine/engine.h"
 #include "session_test_support.h"
@@ -14,51 +13,38 @@ namespace inferx {
 namespace {
 
 using test::ManualPoster;
-using test::PausedEngine;
-
-std::unique_ptr<Engine> MakeEngine(std::unique_ptr<InferenceService> backend,
-                                   std::size_t queue_limit = 8) {
-  auto pool = TokenizerPool::CreateForTest(
-      {std::make_shared<FakeTokenizer>()}, queue_limit);
-  return Engine::CreateForTest(std::move(pool).value(), std::move(backend)).value();
-}
+using test::MakeEngine;
+using test::PausedSession;
 
 EmbeddingEvent EmbedOnce(Engine& engine, EmbeddingInput input = {"ab"}) {
   ManualPoster poster;
   auto stream = engine.Embed(std::move(input), poster.poster());
-  if (!stream.Next().await_ready()) {
-    EXPECT_TRUE(poster.WaitForPost());
-    poster.Drain();
-  }
+  EXPECT_TRUE(poster.WaitReady(stream));
   auto event = stream.Next().await_resume();
   EXPECT_TRUE(event);
   EXPECT_TRUE(stream.finished());
   return event.value_or(EmbeddingEvent{});
 }
 
-TEST(EngineEmbeddingTest, CancelBeforeAndDuringSubmission) {
+TEST(EngineEmbeddingTest, CancelBeforeSubmissionAndWhileQueued) {
   for (bool early : {true, false}) {
-    SCOPED_TRACE(early ? "before encode resumes" : "inside Submit");
+    SCOPED_TRACE(early ? "before encode resumes" : "while queued");
     ManualPoster poster;
-    auto paused = std::make_unique<PausedEngine>();
-    auto* backend = paused.get();
-    auto engine = MakeEngine(std::move(paused));
-    auto stream = engine->Embed({"ab"}, poster.poster());
+    PausedSession session;
+    auto stream = session.engine->Embed({"ab"}, poster.poster());
     ASSERT_TRUE(poster.WaitForPost());
-    if (early) {
-      stream.Cancel();
-    } else {
-      backend->on_submit = [&] { stream.Cancel(); };
-    }
+    if (early) stream.Cancel();
     poster.Drain();
-    EXPECT_EQ(backend->submitted, early ? 0u : 1u);
+    if (!early) stream.Cancel();
+    session.DrainCommands();
+    EXPECT_EQ(session.submitted, early ? 0u : 1u);
     if (!early) {
-      EXPECT_EQ(backend->max_tokens, 1);
-      EXPECT_TRUE(backend->cancelled->load());
+      EXPECT_EQ(session.max_tokens, 1);
+      EXPECT_TRUE(session.cancelled);
       StreamEvent aborted;
       aborted.terminal = true;
       aborted.reason = FinishReason::kAborted;
-      backend->producer.Push(std::move(aborted));
+      session.producer.Push(std::move(aborted));
       poster.Drain();
     }
     ASSERT_TRUE(stream.Next().await_ready());
@@ -71,8 +57,7 @@ TEST(EngineEmbeddingTest, CancelBeforeAndDuringSubmission) {
 
 TEST(EngineEmbeddingTest, ReturnsOnlyTheTerminalVectorAndPromptUsage) {
   const std::vector<float> vector{0.25f, -0.5f};
-  auto engine = MakeEngine(std::make_unique<FakeInferenceService>(
-      std::vector<TokenId>{97}, vector));
+  auto engine = MakeEngine(test::EmbeddingCore(vector));
   auto event = EmbedOnce(*engine);
   EXPECT_TRUE(event.error.ok());
   EXPECT_EQ(event.failure, SessionFailurePhase::kNone);
@@ -84,8 +69,7 @@ TEST(EngineEmbeddingTest, ReturnsOnlyTheTerminalVectorAndPromptUsage) {
 
 TEST(EngineEmbeddingTest, BackendErrorTakesPrecedenceOverMissingVector) {
   for (const auto& error : {OkStatus(), absl::UnavailableError("offline")}) {
-    auto engine = MakeEngine(std::make_unique<FakeInferenceService>(
-        std::vector<TokenId>{97}, std::vector<float>{}, error));
+    auto engine = MakeEngine(test::EmbeddingCore({}, error));
     auto event = EmbedOnce(*engine);
     EXPECT_EQ(event.failure, SessionFailurePhase::kEngine);
     EXPECT_EQ(event.error.code(), error.ok() ? absl::StatusCode::kUnimplemented
@@ -97,9 +81,8 @@ TEST(EngineEmbeddingTest, BackendErrorTakesPrecedenceOverMissingVector) {
 }
 
 TEST(EngineEmbeddingTest, InvalidInputAndStoppedPoolSkipSubmission) {
-  auto paused = std::make_unique<PausedEngine>();
-  auto* backend = paused.get();
-  auto engine = MakeEngine(std::move(paused));
+  PausedSession session;
+  auto& engine = session.engine;
   auto invalid = EmbedOnce(*engine, {});
   EXPECT_EQ(invalid.failure, SessionFailurePhase::kEncode);
   EXPECT_EQ(invalid.error.code(), absl::StatusCode::kInvalidArgument);
@@ -111,7 +94,8 @@ TEST(EngineEmbeddingTest, InvalidInputAndStoppedPoolSkipSubmission) {
   engine->WaitStopped();
   auto stopped = EmbedOnce(*engine);
   EXPECT_EQ(stopped.error.code(), absl::StatusCode::kFailedPrecondition);
-  EXPECT_EQ(backend->submitted, 0u);
+  session.DrainCommands();
+  EXPECT_EQ(session.submitted, 0u);
 }
 
 TEST(EngineEmbeddingTest, MissingBackendAndFullQueueAreDistinct) {
@@ -119,15 +103,14 @@ TEST(EngineEmbeddingTest, MissingBackendAndFullQueueAreDistinct) {
   auto missing = EmbedOnce(*bare);
   EXPECT_EQ(missing.failure, SessionFailurePhase::kEngine);
   EXPECT_EQ(missing.error.code(), absl::StatusCode::kFailedPrecondition);
-  auto full = MakeEngine(std::make_unique<PausedEngine>(), 0);
+  auto full = MakeEngine(test::MakeCore(), 0);
   auto rejected = EmbedOnce(*full);
   EXPECT_EQ(rejected.failure, SessionFailurePhase::kEncode);
   EXPECT_EQ(rejected.error.code(), absl::StatusCode::kResourceExhausted);
 }
 
 TEST(EngineEmbeddingTest, ConcurrentGenerationAndEmbeddingShareIdSequence) {
-  auto engine = MakeEngine(std::make_unique<FakeInferenceService>(
-      std::vector<TokenId>{97}, std::vector<float>{1.f}));
+  auto engine = MakeEngine(test::EmbeddingCore({1.f}));
   ManualPoster generation_poster;
   ManualPoster embedding_poster;
   GenerationInput input;
@@ -140,11 +123,11 @@ TEST(EngineEmbeddingTest, ConcurrentGenerationAndEmbeddingShareIdSequence) {
   generation_poster.Drain();
   other.join();
 
-  ASSERT_TRUE(generation.Next().await_ready());
+  ASSERT_TRUE(generation_poster.WaitReady(generation));
   auto started = generation.Next().await_resume();
   ASSERT_TRUE(started);
   ASSERT_EQ(started->kind, CompletionEvent::Kind::kStarted);
-  ASSERT_TRUE(embedding.Next().await_ready());
+  ASSERT_TRUE(embedding_poster.WaitReady(embedding));
   auto event = embedding.Next().await_resume();
   ASSERT_TRUE(event);
   EXPECT_TRUE(event->error.ok());
@@ -153,7 +136,7 @@ TEST(EngineEmbeddingTest, ConcurrentGenerationAndEmbeddingShareIdSequence) {
   EXPECT_NE(event->request_id, started->request_id);
   EXPECT_TRUE(embedding.finished());
   while (!generation.finished()) {
-    ASSERT_TRUE(generation.Next().await_ready());
+    ASSERT_TRUE(generation_poster.WaitReady(generation));
     auto next = generation.Next().await_resume();
     ASSERT_TRUE(next);
     if (next->kind == CompletionEvent::Kind::kTerminal) {
