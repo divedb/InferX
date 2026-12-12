@@ -1,0 +1,211 @@
+# InferX 重构计划：从 HTTP 服务到可独立调用的 Engine
+
+Step 0 已完成，见[基线报告](engine_refactor_baseline.md)。Step 1–10 待实施。本文描述目标架构和迁移顺序。当前链路见 [请求生命周期](request_lifecycle.md) 和 [Server 设计](server_design.md)。每一步建议独立提交，勾选前运行对应测试并记录结果。
+
+## 目标与边界
+
+让 HTTP、CLI 和 C++ 调用方共享一次完整的生成流程。HTTP 层把协议输入交给 Engine，只有 Engine 创建调度器使用的 `Request`。保留两个有明确语义的流，应用消费文本，Engine 内部消费 token。
+
+```text
+ServeApp
+├── HttpServer + ServerState       路由、鉴权、限流、排空、JSON/SSE
+└── Engine                         输入校验、请求 ID、会话、取消、文本输出
+    ├── TokenizerPool              模板、编码、每个调用线程的解码器
+    └── EngineCore                 命令队列、线程、停止、失败通知
+        └── EngineLoop             单步执行与调度
+            ├── Scheduler          Request 状态、调度预算、KV 资源决策
+            ├── ModelRunner        Worker → Model → Layers → Kernels
+            └── OutputProcessor    token 事件、终态、背压
+```
+
+| 当前实现 | 目标 | 迁移步骤 |
+|---|---|---|
+| CompletionRequest、CompletionService | GenerationInput、Engine::Generate | 4–6 |
+| EmbeddingRequest、EmbeddingService | EmbeddingInput、Engine::Embed | 7 |
+| InferenceService、FakeInferenceService | 生产路径直连 EngineCore，测试使用可控执行器 | 8–9 |
+| GenerateRequest → Request | Engine 构造一次 Request，按值移动 | 3、6 |
+| server 下的 TokenizerPool、StreamDetokenizer | 由 Engine 使用，代码归入 tokenizer 模块 | 4 |
+| ServeApp 分别管理 pool 和 core | ServeApp 管理 Engine 与 HTTP 生命周期 | 8 |
+| EngineCore、EngineLoop | 保留线程外壳与可单测的执行循环 | 全程 |
+
+本轮不改调度策略、KV 布局、CUDA kernel、模型执行和并行策略。保留 EngineLoop 的理由是它已有独立的假执行器测试，合并它对简化调用方没有收益。模型侧 embedding、RPC 和新的 CLI 属于后续功能。
+
+## 先固定接口和所有权
+
+目标接口草图如下，省略构造、配置与内部类型。沿用现有 TaskPoster，调用方提供恢复协程的执行上下文。以后再按 CLI 需求提供同步封装。
+
+```cpp
+// include/inferx/engine/engine.h
+class Engine {
+ public:
+  CompletionStream Generate(GenerationInput input, TaskPoster poster);
+  EmbeddingStream Embed(EmbeddingInput input, TaskPoster poster);
+  void Cancel(RequestId id);
+  void RequestStop();
+  void WaitStopped();
+};
+
+// include/inferx/engine/engine_core.h
+// EngineCore 的内部提交入口
+StatusOr<RequestStream> Submit(Request request, TaskPoster poster);
+```
+
+- **输入**。GenerationInput 先沿用 prompt、messages_json、chat_options、sampling，保持现有文本与聊天行为。OpenAI JSON 结构和默认值合并留在 HTTP。暂不新增预分词入口。
+- **所有权**。Engine 在编码和长度检查成功后分配唯一非零 ID，记录单调时钟的提交时刻，构造 Request。响应的 created 继续使用 Unix 秒。Request 经 SubmitCommand 移交 Scheduler，移动前保存 ID。提交方不保留引用或 token 视图。
+- **错误**。Generate 始终返回流。编码、长度检查、同步入队失败通过首个终态上报。入队成功后发 kStarted，随后零到多个 kTextDelta，最后一个 kTerminal。调度器异步拒绝可能发生在 kStarted 之后。HTTP 只在允许提交响应头时开始 SSE。
+- **取消**。调用方在拿到 ID 前也能通过流取消。提交后流取消、流析构和按 ID 取消汇入同一条命令路径。重复取消、未知 ID 和终态后的取消必须安全。
+- **生命周期**。HTTP 限流与排空归 ServerState，Engine 对自己的异步任务负责。事件循环必须存活到依赖它的回调完成。Engine 及其公共头不依赖 server、cinatra 或 coro_io。
+
+## 逐步实施
+
+### Step 0 · 建立可重复的基线
+
+- [x] 用文末命令核对构建选项和已注册测试。记录提交号、构建类型、CUDA 和回环网络条件。已有 build 的二进制只能作预检，实施前先重新构建。
+- [x] 在 tests/server/http_server_test.cc 固定文本、聊天、流式、非流式、非法参数、限流和无引擎路由的行为。比较响应时归一化动态 ID 和时间戳。
+- [x] 在 tests/server/completion_service_test.cc 增加可暂停的假后端，分别控制编码结束、首批 token 和终态。现有 fake 同步推完所有事件，覆盖不到取消竞态。
+- [x] 保存同一模型、prompt、采样参数和并发度下的首 token 延迟、吞吐、峰值显存、断连后活跃请求数。没有 GPU 时标记为待验证。
+
+**验收**：明确每个基线失败的复现条件。将本来就失败的用例与后续回归分开记录。
+
+### Step 1 · 先打通真实取消路径
+
+涉及 [EngineCore](../src/engine/engine_core.cc)、[EventStream](../include/inferx/core/event_stream.h)、[EngineLoop](../src/engine/engine_loop.cc) 和两个现有 service。
+
+- [ ] 在真实 EngineCore::Impl::Submit 中安装 abort hook。当前只有测试桩设置了该回调，真实流的 Cancel 无法触发队列命令。
+- [ ] 让 hook 捕获请求 ID 和可失效的弱引用。可将命令队列的生命周期改为共享持有，hook 只持 weak_ptr。禁止捕获裸 this 或强持有同一个 producer。入队失败时避免流析构误取消同 ID 的其他请求。
+- [ ] 在取消和终态交错时保证只完成一次。检查 EventStream 析构自动调用 Cancel、终态后释放 hook、加锁期间不调用外部回调。保持 CancelCommand 可在提交队列满时入队。
+- [ ] 用可控执行器走真实提交逻辑，覆盖等待、运行、背压暂停、队列关闭、引擎先销毁和重复取消。编码期间取消应在编码返回后停止提交，检查提交与安装回调之间的竞态。
+
+**验收**：取消到达 Scheduler::AbortRequests，活跃请求和 KV 占用回落，仍在消费的流收到一次 kAborted。自然完成与取消竞争时允许先完成者胜出。仅运行 CreateForTest 的立即失败桩不足以验证本步。
+
+### Step 2 · 分离 HTTP 准入和推理会话
+
+- [ ] 在 src/server/http/completion_handler.h 和 embedding_handler.cc 接管 ServerState::Guard，保持现有解析、校验、准入顺序。删除服务内重复准入，检查 /v1/tokenize 自身的 Guard。
+- [ ] Guard 覆盖整个会话。断连时先取消，再等会话收尾或由独立的在途任务计数跟踪收尾。不能在 handler 返回时让仍需 poster 的回调失去事件循环。
+- [ ] 保留 HTTP 错误映射和 draining 行为。把 admission 失败测试迁到 handler，编码、长度和引擎错误继续由会话测试覆盖。
+
+**验收**：max_inflight_requests 为 1 时，首个请求阻塞期间第二个被拒绝。首个请求正常完成、编码失败或断连后，计数都能归零。排空期间不接收新推理。
+
+### Step 3 · 删除 GenerateRequest，统一移动 Request
+
+- [ ] 同一次提交修改 inference_service.h、engine_core.h、command_queue.h、engine_core.cc、engine_loop.cc、两个 service、fake 及其测试。暂留 InferenceService::AllocateId 以保持中间版本可编译。
+- [ ] 用 Request 替换 Submit 参数及 SubmitCommand 的成员。Request 没有默认构造函数，检查 EngineCommand 的 variant 默认构造、队列搬运、测试夹具和所有聚合初始化。
+- [ ] 在构造处补齐 arrival_time。更新 request.h 的线程说明，允许提交前独占构造，入队后仅引擎线程修改。检查 Scheduler 和 RequestQueue 现有校验，补足非初始状态、重复活动 ID 的拒绝测试。
+- [ ] EngineLoop::SubmitToScheduler 先取 GetRequestId()，再 AddRequest(std::move(...))。仅成功时注册输出，失败时向本次 producer 发送错误，保留原请求。测试桩直接读取 NumPromptTokens()。
+
+**验收**：源码和测试中无 GenerateRequest。验证 ID、时间、采样参数、prompt、拒绝路径和 move-only 队列操作。不得通过复制 token vector 解决编译问题。
+
+### Step 4 · 移出 tokenizer 组件与公共类型
+
+- [ ] 将 src/server/tokenizer_pool.*、stream_detokenizer.* 移至 src/tokenizer/，供跨目标使用的头放入 include/inferx/tokenizer/。调整命名空间、前置声明、测试 include 和 CMake 源列表。
+- [ ] 拆分 serving_types.h。VocabInfo 归 tokenizer，生成和 embedding 的输入、事件、失败阶段归 engine，HTTP 输出格式相关类型留在 server。保留事件终态识别规则。
+- [ ] 让现有 service 暂时消费新类型，先迁移声明再迁移执行逻辑。核对 async_simple 的实际使用点，通过私有依赖提供协程实现，公共头不包含 HTTP 框架头。
+- [ ] 保持池内 worker 编码、当前调用线程增量解码的方式。检查每线程 tokenizer 缓存、队列上限、池析构和 UTF-8 尾部 Flush。
+
+**验收**：tokenizer_pool_test、encode_awaiter_test、stream_detokenizer_test 通过。inferx_tokenizer 不链接 inferx_engine 或 inferx_server。
+
+### Step 5 · 增加 Engine 入口和可测试装配
+
+- [ ] 新增 include/inferx/engine/engine.h、src/engine/engine.cc。用私有实现管理 TokenizerPool、当前后端及在途会话。先让生产路径持有 EngineCore，过渡期允许注入旧 fake。
+- [ ] 从 ServeApp::Create 提取引擎创建流程，传入模型、缓存、调度、执行、并行配置和 tokenizer worker/队列参数。端口、鉴权、HTTP 限流等仍由 Server 使用。
+- [ ] 提供词表元数据、编码和解码的窄入口，支持 tokenize/detokenize 路由。为仅 tokenizer 的测试装配保留显式能力判断，避免创建 GPU 资源。
+- [ ] 在 src/engine/CMakeLists.txt 中添加源文件与 inferx::tokenizer 依赖。增加只链接 inferx::engine 的小型调用测试，覆盖创建失败和重复停止。后续步骤逐个接入 Generate 和 Embed。
+
+**验收**：不链接 inferx_server 也能创建测试 Engine、读词表、编码并关闭。仍可运行原有 HTTP 路由。
+
+### Step 6 · 将生成会话迁入 Engine::Generate
+
+- [ ] 将 completion_service.cc 中的 RunSession 移入 src/engine/generation.cc。过渡期生成与 embedding 都调用同一个后端的 AllocateId，避免碰撞。Step 9 再将分配器整体迁入 Engine。
+- [ ] 按原顺序执行聊天模板或普通编码、长度检查、构造 Request、提交、Started、增量解码、Flush、终态。保留普通文本与聊天对 special tokens 的区别。校验来自非 HTTP 调用方的参数。
+- [ ] 在协程帧中保持取消状态、解码器、计数和输出 producer。检查解码器初始化失败路径，确保不会静默返回成功的空文本。若改变原有错误行为，单独提交并补测试。
+- [ ] 让 CompletionService 临时薄转发到 Engine::Generate，或在同一提交直接切换两个 completion handler。对照旧实现的首事件、文本拼接、finish_reason、usage 和错误阶段。
+
+**验收**：一个不启动 HTTP 的测试能完成文本与聊天生成。验证非法输入、上下文恰好达到上限及超出一个 token、空输出、跨批 UTF-8、多批 token、流消费中断。
+
+### Step 7 · 将 embedding 会话迁入 Engine::Embed
+
+- [ ] 将 embedding_service.cc 的会话逻辑移入 src/engine/embedding.cc，注册 engine_embedding_test。复用编码、ID、取消和关闭机制，保持 embedding 单个终态事件。
+- [ ] 先保持当前行为。现有实现提交 max_tokens = 1 的生成请求并在没有向量时返回错误。用 fake 分别覆盖有效向量、空向量和后端失败，记录当前 HTTP 映射。
+- [ ] 将删除占位生成、在无能力时提前返回 Unimplemented 作为独立后续变更。实施时校验错误优先级与请求计费，不在结构迁移时改变 API 行为。
+
+**验收**：HTTP 与直接调用对同一后端得到一致结果。空向量不被当作有效 embedding。完成与生成并发时 ID 唯一。
+
+### Step 8 · 切换 HTTP 装配并验证退出顺序
+
+- [ ] 修改 serve_app.{h,cc}、http/routes.{h,cc} 和各 handler。ServeApp 持有 Engine、ServerState、HttpServer。HandlerDeps 借用 Engine 与 ServerState，保留模型名和协议默认参数。
+- [ ] 文本、聊天和 embedding 调用 Engine。tokenize、detokenize 和词表查询改用 Step 5 的入口。无推理能力时三个推理路由继续返回 404，其余路由仍可用。
+- [ ] 检查 SSE 首帧、缓冲 JSON、断连取消、认证和健康检查。HTTP 层只处理协议校验、响应和准入，不直接创建 Request 或访问 EngineCore。
+- [ ] 沿用故障通知。引擎线程只发起非阻塞排空信号，禁止在故障回调内等待自身退出。正常停机先拒绝新请求，排空会话，超时则取消剩余请求；确认回调完成后关闭事件循环，再停止并 join 引擎线程，最后释放 tokenizer。故障时先让所有待处理流得到错误终态，再等待排空。
+- [ ] 覆盖 Run 失败、初始化中途失败、并发 RequestShutdown、阻塞编码和慢客户端。清除失败回调后才销毁其借用的对象。
+
+**验收**：http_server_test 与 serve_app_test 通过。连续多次启动、请求、断连、关闭无挂起，无回调访问已析构对象。
+
+### Step 9 · 删除旧抽象和临时适配
+
+- [ ] 先用 tests/unit/engine/engine_loop_test.cc 中的可控执行器模式以及当前 FakeTokenizer 装配测试 Engine。增加仅测试用的创建入口，使用生产队列、取消和终态逻辑，替换 tests/server/fake_engine.h。确保 CreateForTest 和故障注入仍能覆盖原场景。
+- [ ] 移除 EngineCore 对 InferenceService 的继承、AllocateId、旧 override 和旧接口匹配测试。确认 ID 分配器在 Engine 内，外部即使不使用 HTTP 也能安全并发提交。
+- [ ] 删除 inference_service.h、completion_service.*、embedding_service.* 及过渡别名。迁移 completion_service_test 为 engine_generation_test，保留 HTTP 协议与准入测试。更新 tests/server 和 tests/unit/engine 的 CMake 注册。
+- [ ] 清理旧前置声明、过期注释和多余链接依赖。保留 inferx_assert_not_linked 对 engine/tokenizer → server 的约束。确认公共 API 的下游调用方已迁移，并在变更说明中列出破坏性变更。
+
+**验收**：以下搜索应无匹配。再用 CTest 清单确认旧测试有对应的新测试，避免删除测试后出现虚假的通过率。
+
+```sh
+rg -n 'GenerateRequest|InferenceService|CompletionService|EmbeddingService|inference_service\.h|completion_service\.h|embedding_service\.h' include src tests
+rg -n 'server/|cinatra|coro_io' include/inferx/{engine,tokenizer} src/{engine,tokenizer} -g '*.h' -g '*.cc'
+```
+
+### Step 10 · 全量回归与文档同步
+
+- [ ] 从新的构建目录完成一次 Release 构建并运行全部测试。对照 Step 0 的注册清单和结果，明确列出跳过项与环境原因。
+- [ ] 固定模型、并发度和采样参数，重跑 Step 0 的性能场景。对比首 token 延迟、吞吐、显存和取消回收情况。对明显偏离重复运行波动范围的指标定位到具体提交。
+- [ ] 更新 [server_design.md](server_design.md) 与 [request_lifecycle.md](request_lifecycle.md) 的时序图、接口、线程归属、取消和关闭流程。检查 [design_review.md](design_review.md) 与 [pd_disaggregation_design.md](pd_disaggregation_design.md) 中的历史接口引用，区分旧设计记录与当前 API。
+- [ ] 添加一段不依赖 HTTP 的 C++ 调用示例并纳入编译测试。核对 public header、示例和文档中的 API 签名一致。
+
+**交付条件**：同一个 Engine 能被 HTTP 与纯 C++ 调用；构造 Request 只有一个生产路径；取消覆盖编码、等待、执行和背压阶段；旧 service 已移除；正常和故障停机均可收尾。
+
+## 验证命令
+
+在仓库根目录执行。沿用本机工具链，基线使用 build，最终验证时将 build_dir 改为未使用的目录。需要 nvcc 才会启用引擎目标。
+
+```sh
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.local/cuda-12.8/bin:$PATH"
+export LD_LIBRARY_PATH="$HOME/.local/opt/cmake-sys/usr/lib/x86_64-linux-gnu:$HOME/.local/opt/jsoncpp-dev/usr/lib/x86_64-linux-gnu"
+build_dir=build
+cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER="$HOME/.local/cuda-12.8/bin/nvcc" \
+  -DCUDAToolkit_ROOT="$HOME/.local/cuda-12.8" \
+  -DCMAKE_PREFIX_PATH="$HOME/.local/opt/syslibs/usr;$HOME/.local/opt/jsoncpp-dev/usr"
+ninja -C "$build_dir"
+ctest --test-dir "$build_dir" -N
+```
+
+按步骤选择测试组。迁移测试名后同步更新筛选表达式，并核对实际执行数量。
+
+```sh
+# Step 1、3、9：队列、调度循环、输出、真实提交入口
+ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
+  -R '^(command_queue|output_processor|engine_loop|engine_core)_test$'
+
+# Step 4–7：编码、解码、会话。新测试名在对应步骤注册
+ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
+  -R '^(stream_detokenizer|tokenizer_pool|encode_awaiter|completion_service|engine_generation|engine_embedding)_test$'
+
+# Step 2、8：需要允许进程监听本机回环地址
+ctest --test-dir "$build_dir" --output-on-failure --no-tests=error \
+  -R '^(http_server|serve_app)_test$'
+
+# Step 10：包括新注册的测试和 GPU 测试
+ctest --test-dir "$build_dir" --output-on-failure --no-tests=error
+```
+
+## 提交与回退
+
+| 合并点 | 可观察结果 | 回退方式 |
+|---|---|---|
+| Step 0–2 | 旧入口仍可用，取消和准入有回归测试 | 单独回退准入迁移，保留独立的取消修复 |
+| Step 3–4 | 单一 Request，tokenizer 可独立链接 | 按逆序回退文件迁移与签名变更，接口和全部调用方一起还原 |
+| Step 5–7 | 可不启动 HTTP 调用 Engine | 按 embedding、生成、装配的顺序撤回，保留已验证的底层改造 |
+| Step 8 | HTTP 使用 Engine | 切回前一提交的路由与 ServeApp，重新跑 HTTP 和退出测试 |
+| Step 9–10 | 旧接口清理完毕，文档与测试同步 | 如需恢复旧装配，先恢复兼容代码和测试，再回退路由切换 |
+
+每次回退只撤销对应的重构提交，保留工作区其他修改。不要让同一线上请求同时提交到两套后端做比对，以免重复占用 GPU 或重复输出。

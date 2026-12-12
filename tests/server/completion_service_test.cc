@@ -38,6 +38,7 @@ class ManualPoster {
     auto enqueue = [this](std::function<void()> fn) {
       std::lock_guard<std::mutex> lock(mu_);
       queue_.push_back(std::move(fn));
+      ready_.notify_one();
     };
     p.post = enqueue;
     p.post_after = [enqueue](std::function<void()> fn, double) {
@@ -45,6 +46,12 @@ class ManualPoster {
       enqueue(std::move(fn));
     };
     return p;
+  }
+
+  // Hold the completed encode until the test explicitly resumes the session.
+  bool WaitForPost() {
+    std::unique_lock lock(mu_);
+    return ready_.wait_for(lock, 5s, [this] { return !queue_.empty(); });
   }
 
   void Drain() {
@@ -58,6 +65,7 @@ class ManualPoster {
 
  private:
   std::mutex mu_;
+  std::condition_variable ready_;
   std::deque<std::function<void()>> queue_;
 };
 
@@ -125,6 +133,90 @@ CompletionRequest PlainPrompt(std::string prompt) {
   CompletionRequest request;
   request.prompt = std::move(prompt);
   return request;
+}
+
+// Single-session fake. The manual poster serializes Submit and delivery on
+// the test thread. Cancellation and the engine's terminal are separate steps.
+class PausedEngine final : public InferenceService {
+ public:
+  RequestId AllocateId() override { return 1; }
+
+  StatusOr<RequestStream> Submit(GenerateRequest request,
+                                 TaskPoster poster) override {
+    submitted = request.id;
+    producer = RequestStreamProducer(std::move(poster));
+    producer.SetAbortHook([flag = cancelled] { *flag = true; });
+    return producer.MakeStream();
+  }
+
+  void Cancel(RequestId id) override {
+    if (id == submitted) *cancelled = true;
+  }
+
+  RequestId submitted = 0;
+  std::shared_ptr<std::atomic<bool>> cancelled =
+      std::make_shared<std::atomic<bool>>(false);
+  RequestStreamProducer producer;
+};
+
+TEST(CompletionServiceTest, CancellationBeforeEncodeResumesOrAfterFirstBatch) {
+  for (bool early : {true, false}) {
+    SCOPED_TRACE(early ? "before encode resumes" : "after first batch");
+    ManualPoster poster;
+    auto pool = FakePool();
+    ASSERT_NE(pool, nullptr);
+    PausedEngine engine;
+    ServerState state{1};
+    CompletionService service{{&state, pool.get(), &engine, pool->vocab_info()}};
+    auto stream = service.StartSession(PlainPrompt("ab"), poster.poster());
+
+    ASSERT_TRUE(poster.WaitForPost());
+    EXPECT_EQ(state.inflight(), 1u);
+    EXPECT_EQ(engine.submitted, 0u);
+    if (early) stream.Cancel();
+    poster.Drain();
+
+    // Step 0 records the existing early-cancel behavior. Step 1 will skip
+    // submission altogether when cancellation precedes encode resumption.
+    ASSERT_EQ(engine.submitted, 1u);
+    ASSERT_TRUE(stream.Next().await_ready());
+    auto started = stream.Next().await_resume();
+    ASSERT_TRUE(started);
+    EXPECT_EQ(started->kind, CompletionEvent::Kind::kStarted);
+    EXPECT_EQ(engine.cancelled->load(), early);
+    EXPECT_FALSE(stream.Next().await_ready());
+
+    if (!early) {
+      StreamEvent batch;
+      batch.tokens = {97, 98};
+      engine.producer.Push(std::move(batch));
+      poster.Drain();
+      ASSERT_TRUE(stream.Next().await_ready());
+      auto delta = stream.Next().await_resume();
+      ASSERT_TRUE(delta);
+      EXPECT_EQ(delta->kind, CompletionEvent::Kind::kTextDelta);
+      EXPECT_EQ(delta->text_delta, "ab");
+      stream.Cancel();
+    }
+    EXPECT_TRUE(engine.cancelled->load());
+    EXPECT_EQ(state.inflight(), 1u);
+    EXPECT_FALSE(stream.Next().await_ready());
+
+    StreamEvent aborted;
+    aborted.terminal = true;
+    aborted.reason = FinishReason::kAborted;
+    aborted.num_prompt_tokens = 2;
+    engine.producer.Push(std::move(aborted));
+    poster.Drain();
+    ASSERT_TRUE(stream.Next().await_ready());
+    auto terminal = stream.Next().await_resume();
+    ASSERT_TRUE(terminal);
+    EXPECT_EQ(terminal->kind, CompletionEvent::Kind::kTerminal);
+    EXPECT_EQ(terminal->reason, FinishReason::kAborted);
+    EXPECT_EQ(terminal->completion_tokens, early ? 0u : 2u);
+    EXPECT_TRUE(stream.finished());
+    EXPECT_EQ(state.inflight(), 0u);
+  }
 }
 
 TEST(CompletionServiceTest, HappyPathDeliversStartedDeltaTerminal) {

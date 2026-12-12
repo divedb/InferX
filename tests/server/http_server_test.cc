@@ -2,9 +2,12 @@
 
 #include <chrono>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
+
+#include "json/json.h"
 
 #include "fake_engine.h"
 #include "fake_tokenizer.h"
@@ -37,11 +40,21 @@ struct HttpResult {
   std::string body;
 };
 
+Json::Value ParseJson(const std::string& body) {
+  std::istringstream input(body);
+  Json::Value value;
+  std::string errors;
+  EXPECT_TRUE(Json::parseFromStream(Json::CharReaderBuilder{}, input, &value,
+                                    &errors)) << errors << body;
+  return value;
+}
+
 ServerConfig TestConfig(std::uint16_t port) {
   ServerConfig config;
   config.api.host = "127.0.0.1";
   config.api.port = port;
   config.io_threads = 1;
+  config.max_inflight_requests = 1;
   return config;
 }
 
@@ -186,15 +199,17 @@ TEST_F(HttpServerTest, TextCompletionBufferedEndToEnd) {
   auto result = Post("/v1/completions", R"({"prompt":"ab"})");
   ASSERT_FALSE(result.net_err);
   ASSERT_EQ(result.status, 200) << result.body;
-  EXPECT_NE(result.body.find(R"("text":"ab")"), std::string::npos)
-      << result.body;
-  EXPECT_NE(result.body.find(R"("finish_reason":"stop")"), std::string::npos)
-      << result.body;
-  EXPECT_NE(result.body.find(R"("prompt_tokens":2)"), std::string::npos)
-      << result.body;
-  EXPECT_NE(result.body.find(R"("completion_tokens":2)"), std::string::npos)
-      << result.body;
-  EXPECT_NE(result.body.find("\"cmpl-"), std::string::npos) << result.body;
+  const auto json = ParseJson(result.body);
+  EXPECT_TRUE(json["id"].asString().starts_with("cmpl-"));
+  EXPECT_GT(json["created"].asInt64(), 0);
+  EXPECT_EQ(json["model"], "test-model");
+  EXPECT_EQ(json["object"], "text_completion");
+  ASSERT_EQ(json["choices"].size(), 1u);
+  EXPECT_EQ(json["choices"][0]["text"], "ab");
+  EXPECT_EQ(json["choices"][0]["finish_reason"], "stop");
+  EXPECT_EQ(json["usage"]["prompt_tokens"].asInt(), 2);
+  EXPECT_EQ(json["usage"]["completion_tokens"].asInt(), 2);
+  EXPECT_EQ(json["usage"]["total_tokens"].asInt(), 4);
 }
 
 TEST_F(HttpServerTest, ChatCompletionBufferedEndToEnd) {
@@ -204,27 +219,94 @@ TEST_F(HttpServerTest, ChatCompletionBufferedEndToEnd) {
                      R"({"messages":[{"role":"user","content":"hi"}]})");
   ASSERT_FALSE(result.net_err);
   ASSERT_EQ(result.status, 200) << result.body;
-  EXPECT_NE(result.body.find(R"("content":"ab")"), std::string::npos)
-      << result.body;
-  EXPECT_NE(result.body.find("\"chatcmpl-"), std::string::npos)
-      << result.body;
+  const auto json = ParseJson(result.body);
+  EXPECT_TRUE(json["id"].asString().starts_with("chatcmpl-"));
+  EXPECT_GT(json["created"].asInt64(), 0);
+  EXPECT_EQ(json["model"], "test-model");
+  EXPECT_EQ(json["object"], "chat.completion");
+  ASSERT_EQ(json["choices"].size(), 1u);
+  const auto& choice = json["choices"][0];
+  EXPECT_EQ(choice["message"]["role"], "assistant");
+  EXPECT_EQ(choice["message"]["content"], "ab");
+  EXPECT_EQ(choice["finish_reason"], "stop");
+  EXPECT_GT(json["usage"]["prompt_tokens"].asInt(), 0);
+  EXPECT_EQ(json["usage"]["completion_tokens"].asInt(), 2);
 }
 
-TEST_F(HttpServerTest, TextCompletionStreamingEndToEnd) {
-  auto result =
-      Post("/v1/completions", R"({"prompt":"ab","stream":true})");
-  ASSERT_FALSE(result.net_err);
-  ASSERT_EQ(result.status, 200) << result.body;
-  // One delta frame carrying the decoded batch as an OpenAI chunk JSON,
-  // the finish frame, [DONE].
-  EXPECT_NE(result.body.find(
-                R"(data: {"choices":[{"finish_reason":null,"index":0,"text":"ab")"),
-            std::string::npos)
-      << result.body;
-  EXPECT_NE(result.body.find(R"("finish_reason":"stop")"), std::string::npos)
-      << result.body;
-  EXPECT_NE(result.body.find("data: [DONE]"), std::string::npos)
-      << result.body;
+TEST_F(HttpServerTest, StreamingFramesMatchCompletionProtocol) {
+  for (bool chat : {false, true}) {
+    SCOPED_TRACE(chat ? "chat" : "text");
+    const auto result = chat
+        ? Post("/v1/chat/completions",
+               R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}})")
+        : Post("/v1/completions", R"({"prompt":"ab","stream":true})");
+    ASSERT_FALSE(result.net_err);
+    ASSERT_EQ(result.status, 200) << result.body;
+
+    // Compare parsed frames so JSON key order and generated metadata can vary.
+    std::istringstream frames(result.body);
+    std::string line;
+    std::string id;
+    Json::Int64 created = 0;
+    for (int i = 0; i < (chat ? 3 : 2); ++i) {
+      ASSERT_TRUE(std::getline(frames, line));
+      ASSERT_TRUE(line.starts_with("data: ")) << line;
+      const auto frame = ParseJson(line.substr(6));
+      if (i == 0) {
+        id = frame["id"].asString();
+        created = frame["created"].asInt64();
+        EXPECT_TRUE(id.starts_with(chat ? "chatcmpl-" : "cmpl-"));
+        EXPECT_GT(created, 0);
+      }
+      EXPECT_EQ(frame["id"].asString(), id);
+      EXPECT_EQ(frame["created"].asInt64(), created);
+      EXPECT_EQ(frame["model"].asString(), "test-model");
+      EXPECT_EQ(frame["object"].asString(),
+                chat ? "chat.completion.chunk" : "text_completion");
+      if (i == 2) {
+        const auto& usage = frame["usage"];
+        EXPECT_EQ(usage["completion_tokens"].asInt(), 2);
+        EXPECT_GT(usage["prompt_tokens"].asInt(), 0);
+        EXPECT_EQ(usage["total_tokens"].asInt(),
+                  usage["prompt_tokens"].asInt() + 2);
+      } else {
+        ASSERT_EQ(frame["choices"].size(), 1u);
+        const auto& choice = frame["choices"][0];
+        EXPECT_EQ(choice["index"].asUInt(), 0u);
+        ASSERT_TRUE(choice.isMember("finish_reason"));
+        if (i == 0) {
+          EXPECT_TRUE(choice["finish_reason"].isNull());
+          EXPECT_EQ(chat ? choice["delta"]["content"] : choice["text"], "ab");
+        } else {
+          EXPECT_EQ(choice["finish_reason"], "stop");
+        }
+      }
+      ASSERT_TRUE(std::getline(frames, line));
+      EXPECT_TRUE(line.empty());
+    }
+    ASSERT_TRUE(std::getline(frames, line));
+    EXPECT_EQ(line, "data: [DONE]");
+    ASSERT_TRUE(std::getline(frames, line));
+    EXPECT_TRUE(line.empty());
+    EXPECT_FALSE(std::getline(frames, line));
+  }
+}
+
+TEST_F(HttpServerTest, InvalidSamplingAndOverloadFailBeforeSse) {
+  {
+    ServerState::Guard occupied(*state_, /*gated=*/true);
+    ASSERT_TRUE(occupied.admitted());
+    const auto invalid = Post("/v1/completions",
+                              R"({"prompt":"ab","stream":true,"top_k":-1})");
+    ASSERT_EQ(invalid.status, 400) << invalid.body;
+    EXPECT_EQ(ParseJson(invalid.body)["error"]["type"], "invalid_request_error");
+
+    const auto busy = Post("/v1/completions", R"({"prompt":"ab","stream":true})");
+    ASSERT_EQ(busy.status, 503) << busy.body;
+    EXPECT_EQ(ParseJson(busy.body)["error"]["type"], "server_error");
+    EXPECT_EQ(state_->inflight(), 1u);
+  }
+  EXPECT_EQ(Post("/v1/completions", R"({"prompt":"ab"})").status, 200);
 }
 
 TEST_F(HttpServerTest, CompletionWithoutEngineAnswers404) {
