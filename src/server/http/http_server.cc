@@ -143,10 +143,11 @@ class HttpServer::Impl {
   ///   deliberate DoS bound (ServerConfig::body_limit).
   /// - Idle timeout [disabled]: coro_http never starts the idle check
   ///   unless set_timeout_duration(> 0) is called — setting it is what
-  ///   enables keep-alive reclamation at all. Floored at
-  ///   request_timeout: the connection layer cannot tell "idle between
-  ///   requests" from "busy generating with no outbound writes", and a
-  ///   buffered generation can run for minutes without a write.
+  ///   enables connection reclamation at all. It times write silence,
+  ///   and the connection layer cannot tell "idle between requests"
+  ///   from "busy generating with no outbound writes", so the constant
+  ///   must cover the longest gap a buffered generation can leave
+  ///   between stream writes — 600 s.
   /// - Check period [15 s]: the idle timer re-arms every
   ///   check_duration_ and stop() does not cancel the pending wait
   ///   (stop_timer_ is only observed at expiry), so the pending period
@@ -155,16 +156,14 @@ class HttpServer::Impl {
   ///   Order matters: check_duration_ must be set before the timer
   ///   arms (set_timeout_duration starts it).
   /// - Not mapped here: header_read and body_read timeouts (no
-  ///   coro_http setter); queue_wait/request/stream_write timeouts
-  ///   belong to the engine request lifecycle (armed via TaskPoster);
-  ///   max_connections has no coro_http cap (connection growth is
-  ///   bounded by max_inflight_requests instead).
+  ///   coro_http setter); queue_wait and stream-level deadlines belong
+  ///   to the request lifecycle, not the transport.
   void ConfigureTransport() {
+    constexpr std::chrono::seconds kConnectionSilenceTimeout{600};
     server_.set_max_http_body_size(
         static_cast<std::int64_t>(config_.body_limit));
     server_.set_check_duration(std::chrono::seconds(1));
-    server_.set_timeout_duration(
-        std::max(config_.keepalive_idle_timeout, config_.request_timeout));
+    server_.set_timeout_duration(kConnectionSilenceTimeout);
     INFERX_LOG(INFO) << "coro_http frontend configured: "
                      << config_.api.host << ":" << config_.api.port
                      << " io_threads=" << config_.io_threads;

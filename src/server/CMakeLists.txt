@@ -8,7 +8,6 @@ inferx_add_library(
     http/openai_format.cc
     http/http_server.cc
     http/respond.cc
-    http/routes.cc
     http/tokenize_handler.cc
     http/detokenize_handler.cc
     http/embedding_handler.cc

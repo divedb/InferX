@@ -13,8 +13,6 @@ inferx_add_library(
     generation.cc
     embedding.cc
     engine_core.cc
-    engine_loop.cc
-    output_processor.cc
     rank_executor.cc
   PRIVATE_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/src
   DEPS

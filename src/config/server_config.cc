@@ -54,13 +54,10 @@ bool IsKnownKey(const std::string& key) {
       "io_threads",
       "tokenizer_workers",
       "tokenizer_queue_limit",
-      "max_connections",
       "max_inflight_requests",
       "header_limit",
       "body_limit",
       "default_completion_max_tokens",
-      "keepalive_idle_timeout",
-      "request_timeout",
       "drain_timeout",
   };
   for (const std::string& known : kKeys) {
@@ -121,15 +118,12 @@ Status ServerConfig::Validate() const {
   INFERX_RETURN_IF_ERROR(CheckPositive(io_threads, "io_threads"));
   INFERX_RETURN_IF_ERROR(CheckPositive(tokenizer_workers, "tokenizer_workers"));
   INFERX_RETURN_IF_ERROR(CheckPositive(tokenizer_queue_limit, "tokenizer_queue_limit"));
-  INFERX_RETURN_IF_ERROR(CheckPositive(max_connections, "max_connections"));
   INFERX_RETURN_IF_ERROR(CheckPositive(max_inflight_requests, "max_inflight_requests"));
   if (header_limit < 512) return FieldError("header_limit", "must be at least 512");
   if (body_limit < 1024) return FieldError("body_limit", "must be at least 1024");
   if (default_completion_max_tokens < 1) {
     return FieldError("default_completion_max_tokens", "must be at least 1");
   }
-  INFERX_RETURN_IF_ERROR(CheckPositive(keepalive_idle_timeout, "keepalive_idle_timeout"));
-  INFERX_RETURN_IF_ERROR(CheckPositive(request_timeout, "request_timeout"));
   INFERX_RETURN_IF_ERROR(CheckPositive(drain_timeout, "drain_timeout"));
   return OkStatus();
 }
@@ -149,15 +143,11 @@ StatusOr<ServerConfig> ServerConfig::FromJson(const json& json_in) {
   INFERX_RETURN_IF_ERROR(ReadSize(json_in, "io_threads", &config.io_threads));
   INFERX_RETURN_IF_ERROR(ReadSize(json_in, "tokenizer_workers", &config.tokenizer_workers));
   INFERX_RETURN_IF_ERROR(ReadSize(json_in, "tokenizer_queue_limit", &config.tokenizer_queue_limit));
-  INFERX_RETURN_IF_ERROR(ReadSize(json_in, "max_connections", &config.max_connections));
   INFERX_RETURN_IF_ERROR(ReadSize(json_in, "max_inflight_requests", &config.max_inflight_requests));
   INFERX_RETURN_IF_ERROR(ReadSize(json_in, "header_limit", &config.header_limit));
   INFERX_RETURN_IF_ERROR(ReadSize(json_in, "body_limit", &config.body_limit));
   INFERX_RETURN_IF_ERROR(
       ReadUint32(json_in, "default_completion_max_tokens", &config.default_completion_max_tokens));
-  INFERX_RETURN_IF_ERROR(
-      ReadSeconds(json_in, "keepalive_idle_timeout", &config.keepalive_idle_timeout));
-  INFERX_RETURN_IF_ERROR(ReadSeconds(json_in, "request_timeout", &config.request_timeout));
   INFERX_RETURN_IF_ERROR(ReadSeconds(json_in, "drain_timeout", &config.drain_timeout));
   INFERX_RETURN_IF_ERROR(config.Validate());
   return config;
@@ -172,15 +162,12 @@ json ServerConfig::ToJson() const {
   out["io_threads"] = io_threads;
   out["tokenizer_workers"] = tokenizer_workers;
   out["tokenizer_queue_limit"] = tokenizer_queue_limit;
-  out["max_connections"] = max_connections;
   out["max_inflight_requests"] = max_inflight_requests;
   out["header_limit"] = header_limit;
   out["body_limit"] = body_limit;
   out["default_completion_max_tokens"] = default_completion_max_tokens;
   // Durations are serialized unsigned so FromJson's strict type check
   // round-trips; Validate() has already ruled out negatives.
-  out["keepalive_idle_timeout"] = static_cast<std::uint64_t>(keepalive_idle_timeout.count());
-  out["request_timeout"] = static_cast<std::uint64_t>(request_timeout.count());
   out["drain_timeout"] = static_cast<std::uint64_t>(drain_timeout.count());
   return out;
 }

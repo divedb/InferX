@@ -33,13 +33,6 @@ inferx_add_test(
 )
 
 inferx_add_test(
-  NAME output_processor_test
-  SRCS output_processor_test.cc
-  DEPS inferx::engine
-  LABELS unit
-)
-
-inferx_add_test(
   NAME engine_loop_test
   SRCS engine_loop_test.cc
   DEPS inferx::engine

@@ -42,11 +42,6 @@ struct ServerConfig {
   /// EXAMPLE: --tokenizer-queue-limit 64
   std::size_t tokenizer_queue_limit = 64;
 
-  /// Maximum simultaneously open connections; excess accepts are closed
-  /// with a best-effort 503 and counted.
-  /// EXAMPLE: "max_connections": 4096
-  std::size_t max_connections = 4096;
-
   /// Maximum inference requests admitted at once — preparing, streaming,
   /// or cancelled but not yet released; excess requests get 503 with
   /// Retry-After.
@@ -70,16 +65,6 @@ struct ServerConfig {
   /// checkpoint are silent (the OpenAI completions default).
   /// EXAMPLE: "default_completion_max_tokens": 16
   std::uint32_t default_completion_max_tokens = 16;
-
-  /// Idle time a keep-alive connection may wait for the next request
-  /// before being closed silently.
-  /// EXAMPLE: "keepalive_idle_timeout": 60
-  std::chrono::seconds keepalive_idle_timeout{60};
-
-  /// Total per-request budget; expiry answers 504 before the headers are
-  /// committed, or an in-stream error event after.
-  /// EXAMPLE: "request_timeout": 600
-  std::chrono::seconds request_timeout{600};
 
   /// Grace period for in-flight requests to finish after a shutdown signal
   /// before they are cancelled.
