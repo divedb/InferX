@@ -1,5 +1,3 @@
-# Engine shares TokenizerService and owns EngineCore. Public generation and
-# embedding types live in session_types.h.
 inferx_add_library(
   NAME engine
   SRCS
@@ -10,9 +8,6 @@ inferx_add_library(
     worker.cc
     input_batch.cc
     engine.cc
-    generation.cc
-    embedding.cc
-    engine_core.cc
     rank_executor.cc
   PRIVATE_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/src
   DEPS
@@ -28,5 +23,4 @@ inferx_add_library(
     absl::statusor
     absl::strings
     absl::synchronization
-  PRIVATE_DEPS inferx::async_simple
 )

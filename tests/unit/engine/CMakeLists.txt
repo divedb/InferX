@@ -2,7 +2,7 @@
 # model_runner_graph_gpu_test shares the models test fixture header.
 include_directories(${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tests/unit/models)
 
-foreach(test_name IN ITEMS engine engine_core engine_generation engine_embedding)
+foreach(test_name IN ITEMS engine engine_generation engine_embedding)
   inferx_add_test(
     NAME ${test_name}_test
     SRCS ${test_name}_test.cc
@@ -12,22 +12,8 @@ foreach(test_name IN ITEMS engine engine_core engine_generation engine_embedding
 endforeach()
 
 inferx_add_test(
-  NAME session_types_test
-  SRCS session_types_test.cc
-  DEPS inferx::engine
-  LABELS unit
-)
-
-inferx_add_test(
   NAME request_test
   SRCS request_test.cc
-  DEPS inferx::engine
-  LABELS unit
-)
-
-inferx_add_test(
-  NAME command_queue_test
-  SRCS command_queue_test.cc
   DEPS inferx::engine
   LABELS unit
 )
