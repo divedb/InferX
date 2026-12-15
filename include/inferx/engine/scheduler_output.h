@@ -33,8 +33,8 @@ struct ScheduledRequest {
 
 /// \brief Full state for a request the model runner has never seen.
 ///
-/// `prompt_token_ids` borrows from the Request: the scheduler holds the
-/// Request until UpdateFromOutput returns, so the borrow outlives the step.
+/// `prompt_token_ids` borrows from the RequestState: the scheduler holds the
+/// RequestState until UpdateFromOutput returns, so the borrow outlives the step.
 /// For a resumed preemption victim this is prompt plus retained accepted
 /// output -- the replay sequence whose KV must be (re)computed.
 struct NewRequestData {

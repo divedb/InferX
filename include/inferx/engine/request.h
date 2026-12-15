@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -11,11 +12,71 @@
 
 #include "absl/types/span.h"
 #include "inferx/core/status.h"
+#include "inferx/core/task_poster.h"
 #include "inferx/engine/request_types.h"
 #include "inferx/sampling/sampling_params.h"
 #include "inferx/tokenizer/id.h"
+#include "inferx/tokenizer/prompt.h"
 
 namespace inferx {
+
+struct RequestOutput;
+
+/// \brief Receives one request's outputs. Called serially in the order
+///        produced; exactly one call carries a terminal output.
+using OutputCallback = std::move_only_function<void(RequestOutput)>;
+
+/// \brief How one submission reports back. This describes the Submit call, not
+///        what the request asks for, so it is passed next to the Request rather
+///        than stored in it. Both members are required.
+struct Delivery {
+  TaskPoster poster{};
+  OutputCallback on_output{};
+};
+
+/// \brief What to compute: a plain, copyable description with no ID (the
+///        engine assigns one at submission), no engine state and no callbacks.
+///
+/// The task is a variant, so a request can never carry options of the other
+/// kind: an embedding has no sampling parameters or stream mode, and the
+/// stream mode replaces the mutually constrained streaming / manual_ack
+/// switches.
+struct Request {
+  enum class Type { kGenerate, kEmbedding };
+  using Input = std::variant<TextPrompt, ChatPrompt, std::vector<TokenId>>;
+
+  /// \brief A generation task.
+  struct Generation {
+    /// \brief How much each RequestOutput carries.
+    enum class Stream : std::uint8_t {
+      kOff,        ///< Only the terminal output.
+      kAuto,       ///< Deltas per step; the engine acknowledges each delivery.
+      kManualAck,  ///< Deltas per step; the consumer acknowledges each delivery.
+    };
+
+    sampling::SamplingParams sampling{};
+    Stream stream = Stream::kOff;
+  };
+
+  /// \brief An embedding task: nothing to configure beyond the input.
+  struct Embedding {};
+
+  static Request Generate(Input prompt, sampling::SamplingParams params = {},
+                          Generation::Stream stream = Generation::Stream::kOff);
+  static Request Embed(Input prompt);
+
+  Input prompt;
+  std::string cache_salt{};  ///< Empty means unsalted.
+  /// \brief Exactly one task; see Generation and Embedding.
+  std::variant<Generation, Embedding> task;
+
+  /// \brief Which task this request carries, derived from `task`.
+  ///
+  /// \return The request type.
+  Type type() const noexcept {
+    return std::holds_alternative<Generation>(task) ? Type::kGenerate : Type::kEmbedding;
+  }
+};
 
 /// \brief A single generation request and its mutable per-request state.
 ///        The request vocabulary (RequestId, RequestStatus, FinishReason,
@@ -28,10 +89,10 @@ namespace inferx {
 /// hashing and speculative verification a single sequence to work on, while
 /// prompt() / output() expose cheap zero-copy views.
 ///
-/// Threading: the caller constructs and configures a Request exclusively.
+/// Threading: the caller constructs and configures a RequestState exclusively.
 /// Submit transfers ownership by move. Only the engine thread may mutate
 /// it afterwards. Do not retain spans into a submitted request.
-class Request {
+class RequestState {
  public:
   /// \brief Creates a request in the kWaiting state.
   ///
@@ -42,13 +103,13 @@ class Request {
   /// \param arrival_time Monotonic arrival timestamp in seconds, used for
   ///                     FCFS ordering, latency metrics and timeouts.
   ///                     Zero records the construction time.
-  Request(RequestId id, std::vector<TokenId> prompt, sampling::SamplingParams params = {},
-          double arrival_time = 0.0);
+  RequestState(RequestId id, std::vector<TokenId> prompt, sampling::SamplingParams params = {},
+               double arrival_time = 0.0);
 
-  Request(const Request&) = delete;
-  Request& operator=(const Request&) = delete;
-  Request(Request&&) = default;
-  Request& operator=(Request&&) = default;
+  RequestState(const RequestState&) = delete;
+  RequestState& operator=(const RequestState&) = delete;
+  RequestState(RequestState&&) = default;
+  RequestState& operator=(RequestState&&) = default;
 
   /// \brief Returns the unique request id assigned by the engine.
   ///

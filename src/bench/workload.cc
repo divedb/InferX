@@ -55,7 +55,7 @@ void Run(const WorkloadParams& params) {
         p.temperature = 0;
         p.ignore_eos = true;
         p.max_tokens = output_len;
-        Check(scheduler.AddRequest(Request(base + i, prompts[i], p)));
+        Check(scheduler.AddRequest(RequestState(base + i, prompts[i], p)));
       }
       while (scheduler.HasRequests()) {
         const auto step_start = Clock::now();

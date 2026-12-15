@@ -16,14 +16,14 @@ Scheduler::Scheduler(SchedulerConfig config, std::vector<TokenId> eos_token_ids,
 
 Scheduler::~Scheduler() {
   if (attention_ == nullptr) return;
-  for (const Request& request : running_) {
+  for (const RequestState& request : running_) {
     const Status released = attention_->Cache().Release(request.GetRequestId());
     assert(released.ok());
     (void)released;
   }
 }
 
-Status Scheduler::AddRequest(Request request) {
+Status Scheduler::AddRequest(RequestState request) {
   const RequestId id = request.GetRequestId();
   if (request.GetStatus() != RequestStatus::kWaiting || request.IsPaused() ||
       request.NumPreemptions() != 0 || request.NumComputedTokens() != 0 ||
@@ -70,7 +70,7 @@ StatusOr<SchedulerOutput> Scheduler::Schedule() {
   // cover preempts newer requests to make room (vLLM V1 recompute
   // preemption); when no victim can help it waits a step.
   for (size_t i = 0; i < running_.size() && budget > 0; ++i) {
-    Request& request = running_[i];
+    RequestState& request = running_[i];
     // Backpressure hold: a paused request yields this step outright —
     // no reservation, no watermark advance, KV untouched (a suspension,
     // not a preemption).
@@ -111,11 +111,11 @@ StatusOr<SchedulerOutput> Scheduler::Schedule() {
   // prompt longer than the budget enters as chunked prefill.
   while (!waiting_.empty() && budget > 0 &&
          static_cast<int>(running_.size()) < config_.max_num_seqs) {
-    StatusOr<Request> popped = waiting_.Pop();
+    StatusOr<RequestState> popped = waiting_.Pop();
     if (!popped.ok()) {
       return popped.status();
     }
-    Request request = std::move(*popped);
+    RequestState request = std::move(*popped);
     // Adopt the cached prefix first: its blocks are pinned and its tokens
     // count as computed, so the first chunk only schedules the uncached
     // tail. The sequence hashed is prompt plus retained output for a
@@ -208,7 +208,7 @@ Status Scheduler::UpdateFromOutput(const SchedulerOutput& output,
     if (it == running_index_.end()) {
       return InternalError("sampled request ", id, " is not running");
     }
-    Request& request = running_[it->second];
+    RequestState& request = running_[it->second];
 
     // The scheduled chunk just completed: every full block below the
     // watermark now holds computed KV and can join the prefix index. Tokens
@@ -279,7 +279,7 @@ bool Scheduler::PreemptNewestAfter(size_t keep, std::vector<RequestId>* preempte
 
   const size_t victim_index = running_.size() - 1;
   const RequestId victim_id = running_[victim_index].GetRequestId();
-  Request victim = std::move(running_[victim_index]);
+  RequestState victim = std::move(running_[victim_index]);
   running_.pop_back();
   running_index_.erase(victim.GetRequestId());
 
@@ -303,41 +303,41 @@ bool Scheduler::PreemptNewestAfter(size_t keep, std::vector<RequestId>* preempte
   return true;
 }
 
-Request* Scheduler::FindRequest(RequestId id) {
+RequestState* Scheduler::FindRequest(RequestId id) {
   if (auto it = running_index_.find(id); it != running_index_.end()) {
     return &running_[it->second];
   }
   return waiting_.Find(id);
 }
 
-const Request* Scheduler::FindRequest(RequestId id) const {
+const RequestState* Scheduler::FindRequest(RequestId id) const {
   return const_cast<Scheduler*>(this)->FindRequest(id);
 }
 
 bool Scheduler::SetPaused(RequestId id, bool paused) {
-  Request* request = FindRequest(id);
+  RequestState* request = FindRequest(id);
   if (request == nullptr || request->IsPaused() == paused) return false;
   request->SetPaused(paused);
   return true;
 }
 
 bool Scheduler::IsPaused(RequestId id) const {
-  const Request* request = FindRequest(id);
+  const RequestState* request = FindRequest(id);
   return request != nullptr && request->IsPaused();
 }
 
 bool Scheduler::HasSchedulableRequests() const {
-  for (const Request& request : running_) {
+  for (const RequestState& request : running_) {
     if (!request.IsPaused()) return true;
   }
   return waiting_.HasUnpaused();
 }
 
-std::optional<Request> Scheduler::PopFinished() {
+std::optional<RequestState> Scheduler::PopFinished() {
   if (finished_.empty()) {
     return std::nullopt;
   }
-  Request request = std::move(finished_.front());
+  RequestState request = std::move(finished_.front());
   finished_.pop_front();
   active_ids_.erase(request.GetRequestId());
   return request;
@@ -366,7 +366,7 @@ std::vector<uint64_t> Scheduler::AbortRequests(absl::Span<const uint64_t> reques
       continue;
     }
     const size_t index = it->second;
-    Request& request = running_[index];
+    RequestState& request = running_[index];
     const Status released = attention_->Cache().Release(id);
     assert(released.ok());
     (void)released;

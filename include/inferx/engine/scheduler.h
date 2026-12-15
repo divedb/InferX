@@ -78,7 +78,7 @@ class Scheduler {
   /// The caller transfers a fresh waiting request. Its ID remains reserved
   /// until PopFinished, including during preemption and pending delivery.
   /// Invalid state, duplicate ID and queue overflow leave the original intact.
-  Status AddRequest(Request request);
+  Status AddRequest(RequestState request);
 
   /// \brief Computes the next step's plan against the token budget.
   ///
@@ -115,7 +115,7 @@ class Scheduler {
   /// \brief Removes a finished request, transferring its output tokens.
   ///
   /// \return The finished request, or nullopt when none is waiting.
-  std::optional<Request> PopFinished();
+  std::optional<RequestState> PopFinished();
 
   /// \brief Aborts requests by id.
   ///
@@ -146,7 +146,7 @@ class Scheduler {
   absl::flat_hash_set<RequestId> active_ids_;
   RequestQueue waiting_;
   /// Running requests in admission order.
-  std::vector<Request> running_;
+  std::vector<RequestState> running_;
   absl::flat_hash_map<RequestId, size_t> running_index_;
 
   /// \brief Preempts the newest running request after `keep` so the request
@@ -165,11 +165,11 @@ class Scheduler {
   /// \brief Finds the request by id, running or waiting (backpressure
   ///        spans both — a paused request can be preempted into the
   ///        waiting queue).
-  Request* FindRequest(RequestId id);
-  const Request* FindRequest(RequestId id) const;
+  RequestState* FindRequest(RequestId id);
+  const RequestState* FindRequest(RequestId id) const;
 
   /// Finished requests awaiting pickup, oldest first.
-  std::deque<Request> finished_;
+  std::deque<RequestState> finished_;
   /// Finishes gathered by UpdateFromOutput, delivered by the next Schedule().
   std::vector<RequestId> pending_finish_notifications_;
 

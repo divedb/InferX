@@ -1,6 +1,6 @@
 # InferX 请求链路目标 API 与使用示例
 
-[快速开始](#快速开始) · [组件分工](#组件分工) · [约定](#约定) · [直接提交请求](#直接提交请求) · [Engine](#engine) · [Generate](#generate) · [Submit](#submit) · [Request](#request) · [RequestOutput](#requestoutput) · [RequestHandle](#requesthandle) · [RequestState](#requeststate) · [TaskPoster 与 TokenizerService](#taskposter-与-tokenizerservice) · [EngineLoop](#engineloop) · [Scheduler](#scheduler) · [RequestQueue](#requestqueue) · [StepExecutor](#stepexecutor) · [文件组织](#文件组织) · [HTTP 服务](#http-服务) · [使用示例](#使用示例) · [暂不提供](#暂不提供)
+[快速开始](#快速开始) · [组件分工](#组件分工) · [约定](#约定) · [直接提交请求](#直接提交请求) · [Engine](#engine) · [Generate](#generate) · [Submit](#submit) · [Request](#request) · [Delivery](#delivery) · [RequestOutput](#requestoutput) · [RequestHandle](#requesthandle) · [RequestState](#requeststate) · [TaskPoster 与 TokenizerService](#taskposter-与-tokenizerservice) · [EngineLoop](#engineloop) · [Scheduler](#scheduler) · [RequestQueue](#requestqueue) · [StepExecutor](#stepexecutor) · [文件组织](#文件组织) · [HTTP 服务](#http-服务) · [使用示例](#使用示例) · [暂不提供](#暂不提供)
 
 本文描述目标 API，省略命名空间、头文件和部分私有成员。普通 C++ 程序用 `Engine::Generate` 直接获取文本。HTTP 服务和需要自行控制 token、取消或背压的调用方使用 `Engine::Submit`。
 
@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
 |---|---|---|
 | 一次获取完整文本 | `Generate(prompt, params)` | `StatusOr<std::string>` |
 | 边生成边显示文本 | `Generate(prompt, params, on_text)` | 调用线程依次消费文本片段，函数返回最终 `Status` |
-| 异步生成、输入 token ID 或计算向量 | `Submit(std::move(request))` | 受理时返回 `RequestHandle`，通过 `on_output` 交付 `RequestOutput` |
+| 异步生成、输入 token ID 或计算向量 | `Submit(std::move(request), std::move(delivery))` | 受理时返回 `RequestHandle`，通过 `on_output` 交付 `RequestOutput` |
 
 ## 组件分工
 
@@ -55,7 +55,8 @@ Engine::Generate ──▶ Engine::Submit ◀── HTTP / 异步调用方
 
 | 类型 | 使用范围 | 职责 |
 |---|---|---|
-| `Request` | 公共 | 描述输入、任务类型、采样参数和输出方式 |
+| `Request` | 公共 | 描述输入、任务类型、采样参数和增量交付方式 |
+| `Delivery` | 公共 | 指定输出回调 `on_output` 及其执行器 `poster` |
 | `RequestHandle` | 公共 | 查询请求 ID、取消请求、确认流式增量 |
 | `RequestOutput` | 公共 | 持有一批输出、累计用量、结束原因和错误 |
 | `RequestState` | 引擎内部 | 保存已编码的 token、调度状态和 KV 计算进度 |
@@ -71,7 +72,7 @@ Engine::Generate ──▶ Engine::Submit ◀── HTTP / 异步调用方
 | 调度线程 | `EngineLoop::Run` 所在线程，独占调度器和运行中的请求 |
 | 回调执行器 | `TaskPoster` 指定的串行上下文，执行 `on_output` |
 
-1. 调用方将 `Request` 移入 `Engine::Submit`。即使同步拒绝，也不再使用已移走的请求。
+1. 调用方将 `Request` 和 `Delivery` 移入 `Engine::Submit`。即使同步拒绝，也不再使用已移走的请求和交付参数。
 2. 文本和聊天输入交给分词服务，编码回调持有后续提交所需的参数和交付上下文。直接输入 token ID 时跳过编码。
 3. 校验通过后，引擎用已有的 ID 和 token 构造 `RequestState`。成功入队后，只有调度线程可以修改它。
 4. 每次投递都按值传递 `RequestOutput`。输出和句柄均不引用 `RequestState`，调用方可以把输出移出回调保存。
@@ -107,17 +108,15 @@ Engine::Generate ──▶ Engine::Submit ◀── HTTP / 异步调用方
 
 ## 直接提交请求
 
-需要原始 token 时，直接提交 `Request`。下面的非流式请求在调用方指定的 `poster` 上一次收到完整结果。`Submit` 成功返回表示请求已受理。
+需要原始 token 时，直接提交 `Request`。`Delivery` 指定输出回调及其执行器，下面的非流式请求在调用方指定的 `poster` 上一次收到完整结果。`Submit` 成功返回表示请求已受理。
 
 ```cpp
-auto request = Request::Generate(TextPrompt{"Hello"}, params);
-request.poster = poster;
-request.on_output = [](RequestOutput output) {
-  if (!output.error.ok()) return ReportError(output.error);
-  ConsumeTokens(output.token_ids);
-};
-
-auto submitted = engine.Submit(std::move(request));
+auto submitted = engine.Submit(
+    Request::Generate(TextPrompt{"Hello"}, params),
+    Delivery{poster, [](RequestOutput output) {
+      if (!output.error.ok()) return ReportError(output.error);
+      ConsumeTokens(output.token_ids);
+    }});
 if (!submitted.ok()) ReportError(submitted.status());
 ```
 
@@ -156,7 +155,7 @@ class Engine {
       Prompt prompt, sampling::SamplingParams params,
       std::function<Status(std::string_view)> on_text);
 
-  [[nodiscard]] StatusOr<RequestHandle> Submit(Request request);
+  [[nodiscard]] StatusOr<RequestHandle> Submit(Request request, Delivery delivery);
   EngineStats Stats() const;
   bool IsRunning() const noexcept;
   void SetFailureHook(std::function<void(Status)> hook);
@@ -186,7 +185,7 @@ class Engine {
 
 - 完整文本重载通过流式重载拼接所有片段，成功时返回完整字符串，零输出时返回空字符串。失败时返回错误状态。
 - 流式重载在调用线程串行调用 `on_text`，只交付非空片段。`std::string_view` 仅在本次回调内有效。回调不得抛异常，返回 `OkStatus()` 继续生成，返回非 OK 则提前结束消费。空回调在提交前返回 `InvalidArgumentError`。
-- 每次调用在当前线程创建一个 `StreamDetokenizer`。创建失败时直接返回错误。将 `Prompt` 中具体的文本或聊天输入移入 `Request::Generate`，启用流式输出和自动确认，设置内部 `poster`、`on_output` 后调用一次 `Submit`。同步拒绝时立即返回该状态。
+- 每次调用在当前线程创建一个 `StreamDetokenizer`。创建失败时直接返回错误。将 `Prompt` 中具体的文本或聊天输入移入 `Request::Generate`，以 `Generation::Stream::kAuto` 启用流式输出和自动确认，再连同携带内部 `poster`、`on_output` 的 `Delivery` 调用一次 `Submit`。同步拒绝时立即返回该状态。
 - 内部 `poster` 把任务放入本次调用的 FIFO 队列并唤醒调用线程。调用线程用条件变量等待任务，在锁外执行解码和用户回调。每次调用无需创建执行器线程。每批任务返回后自动确认 token，慢消费者沿用现有背压限制。
 - 每批先用 `Feed` 处理新增 token，包括终态中的最后一批。成功结束时再调用一次 `Flush`，交付剩余内容。生成失败时返回 `output.error`，已交付的文本保留。
 - `on_text` 返回错误时保存首个错误，若请求尚未结束则调用 `Cancel()`。后续任务照常消费到终态，不再调用 `on_text`。若最后一批或 `Flush` 时出错，本次终态处理完即可返回原错误。`Generate` 返回后不会再访问调用方的回调状态。
@@ -197,7 +196,7 @@ class Engine {
 `Submit` 可从任意线程调用，按以下顺序处理。
 
 1. 引擎已停止时返回 `UnavailableError`。
-2. 校验 `poster`、`on_output`、输入和流式选项。仅生成请求校验采样参数。无效参数返回 `InvalidArgumentError`。
+2. 校验 `delivery` 中的 `poster`、`on_output`，以及请求的输入。仅生成请求校验采样参数。无效参数返回 `InvalidArgumentError`。
 3. 分配 ID，记录到达时间，创建句柄和交付上下文。根据输入类型选择下面两条路径之一。
 
    - 直接输入 token ID 时，同步校验 token 范围和上下文长度，构造 `RequestState` 并调用 `EngineLoop::Submit`。入队成功即受理，失败则直接返回错误。
@@ -214,31 +213,50 @@ class Engine {
 ### Request
 
 ```cpp
-class RequestHandle;
-struct RequestOutput;
-
 struct Request {
   enum class Type { kGenerate, kEmbedding };
   using Input = std::variant<TextPrompt, ChatPrompt, std::vector<TokenId>>;
 
-  static Request Generate(Input prompt, sampling::SamplingParams params = {});
+  struct Generation {
+    enum class Stream : std::uint8_t { kOff, kAuto, kManualAck };
+
+    sampling::SamplingParams sampling{};
+    Stream stream = Stream::kOff;
+  };
+
+  struct Embedding {};
+
+  static Request Generate(Input prompt, sampling::SamplingParams params = {},
+                          Generation::Stream stream = Generation::Stream::kOff);
   static Request Embed(Input prompt);
 
-  Type type = Type::kGenerate;
   Input prompt;
-  sampling::SamplingParams sampling{};
   std::string cache_salt;
-  bool streaming = false;
-  bool manual_ack = false;
+  std::variant<Generation, Embedding> task;
 
-  TaskPoster poster;
-  std::move_only_function<void(RequestOutput)> on_output;
+  Type type() const noexcept;  // 由 task 推导
 };
 ```
 
-- `Request::Generate` 设置 `kGenerate` 和采样参数，`Request::Embed` 设置 `kEmbedding`。两者都支持文本、聊天消息和 token ID。文本和聊天输入保留原有编码选项，`cache_salt` 用于隔离前缀缓存。
-- `streaming` 只对生成请求开放。向量请求忽略 `sampling`，设置 `streaming = true` 时同步返回 `InvalidArgumentError`。`manual_ack = true` 要求启用流式生成。
-- `poster` 和 `on_output` 必填。`Request` 因持有 `std::move_only_function` 只能移动。编码回调和输出任务共享交付上下文，同一请求始终调用同一个 `on_output` 实例。
+- `Request::Generate` 构造生成任务，`Request::Embed` 构造向量任务。两者都支持文本、聊天消息和 token ID。文本和聊天输入保留原有编码选项，`cache_salt` 用于隔离前缀缓存。
+- `task` 是 `std::variant<Generation, Embedding>`。向量任务只有一个空的 `Embedding`，不可能带上采样参数或流式选项；`Generation::Stream` 取代原来互相约束的 `streaming` 和 `manual_ack` 两个开关。
+- `Request` 只描述要计算什么：没有 ID、引擎状态和回调，可以拷贝。区分任务时读 `type()`，它由 `task` 推导，不单独保存。输出回调放在 `Delivery` 中随 `Submit` 传入。
+
+### Delivery
+
+```cpp
+struct RequestOutput;
+
+using OutputCallback = std::move_only_function<void(RequestOutput)>;
+
+struct Delivery {
+  TaskPoster poster;
+  OutputCallback on_output;
+};
+```
+
+- `Delivery` 描述这一次提交如何回报，不属于请求内容，所以作为 `Submit` 的参数而不是 `Request` 的字段。`poster` 和 `on_output` 必填，`Submit` 在分配 ID 前校验。
+- `Delivery` 因持有 `std::move_only_function` 只能移动。编码回调和输出任务共享交付上下文，同一请求始终调用同一个 `on_output` 实例。
 
 ### RequestOutput
 
@@ -303,7 +321,7 @@ class RequestHandle {
 - `Cancel()` 幂等。编码回调在提交调度器前检查取消，若已取消则跳过入队，直接交付取消终态。已入队的请求由调度线程在 `Schedule()` 开头处理取消。完成先发生时，取消不改变结果。
 - `IsFinished()` 表示引擎已确定终态。此时执行器里可能还有未消费的增量，回调内须用 `output.Finished()` 判断当前批次是否为最后一批。
 - 取消和确认通过弱引用唤醒调度线程。终态后的取消和迟到的确认不得访问已销毁的调度器。
-- 仅流式生成累计未确认数。每次投递前加上 `output.token_ids.size()`，包括终态携带的 token。默认在回调返回后自动扣减。手动模式下，消费者写完或丢弃每个非空批次后调用一次 `Acknowledge(n)`，`n` 取本批大小，不能使用累计的 `num_output_tokens`。空批次无需确认。
+- 仅流式生成累计未确认数。每次投递前加上 `output.token_ids.size()`，包括终态携带的 token。默认在回调返回后自动扣减。手动模式（`Generation::Stream::kManualAck`）下，消费者写完或丢弃每个非空批次后调用一次 `Acknowledge(n)`，`n` 取本批大小，不能使用累计的 `num_output_tokens`。空批次无需确认。
 - 调度线程在每步开始前比较未确认数和 `SchedulerConfig::max_pending_tokens`，这是引擎级配置。达到上限时暂停该请求，降到上限的一半或以下时恢复。暂停的请求保留 KV 和已计算 token 数，只是不被调度。上限不大于 0 时关闭此机制。
 - 暂停期间消费者必须持续确认或取消。终态投递不等待最后一批的确认，HTTP 写入排空由端点负责。
 
@@ -586,7 +604,7 @@ EngineLoop::StepExecutor execute =
 | 位置 | 内容 |
 |---|---|
 | `include/inferx/engine/engine.h` | `Engine`、`EngineConfig` 和对外统计快照 |
-| `include/inferx/engine/request.h`、`request_types.h` | 请求、句柄、输出和共享枚举 |
+| `include/inferx/engine/request.h`、`request_types.h` | 请求、交付、句柄、输出和共享枚举 |
 | `include/inferx/core/task_poster.h` | `Task` 和 `TaskPoster` |
 | `src/engine/engine.cc` | `Engine::Impl`、同步文本生成、受理和分词衔接 |
 | `src/engine/engine_loop.h`、`engine_loop.cc` | 提交队列、调度线程、`StepExecutor` 和输出交付 |
@@ -627,7 +645,7 @@ class ServeApp {
 };
 ```
 
-- `ServeApp` 通过 `Engine::Create(config, tokenizers)` 向引擎注入共享分词服务。推理端点使用 `Submit` 和连接的 `TaskPoster`。`HttpServer` 借用这些依赖。分词服务和引擎由 `ServeApp` 负责停止。
+- `ServeApp` 通过 `Engine::Create(config, tokenizers)` 向引擎注入共享分词服务。推理端点使用 `Submit`，并用连接的 `TaskPoster` 构造 `Delivery`。`HttpServer` 借用这些依赖。分词服务和引擎由 `ServeApp` 负责停止。
 - `Run()` 阻塞调用线程直到排空完成，`Shutdown()` 可从任意线程发起排空。
 - `default_sampling` 仅对生成端点生效。`default_completion_max_tokens` 只在 completions 端点使用，是请求未给出 `max_tokens` 时的兜底。
 - 端点从 `RequestHandle::Id()` 或 `output.id` 取响应 ID，自行记录 `created`，用终态的累计计数生成用量。同步拒绝读取 `submitted.status()`，异步失败读取 `output.error`。
@@ -669,24 +687,22 @@ std::cout << *reply << '\n';
 直接输入 token ID 时跳过分词。向量请求使用同一提交入口，从 `embedding` 读取结果。
 
 ```cpp
-auto request = Request::Generate(std::vector<TokenId>{42, 17}, params);
-request.poster = poster;
-request.on_output = [](RequestOutput output) {
-  if (!output.error.ok()) return ReportError(output.error);
-  ConsumeTokens(output.token_ids);
-};
-auto submitted = engine.Submit(std::move(request));
+auto submitted = engine.Submit(
+    Request::Generate(std::vector<TokenId>{42, 17}, params),
+    Delivery{poster, [](RequestOutput output) {
+      if (!output.error.ok()) return ReportError(output.error);
+      ConsumeTokens(output.token_ids);
+    }});
 if (!submitted.ok()) ReportError(submitted.status());
 ```
 
 ```cpp
-auto request = Request::Embed(TextPrompt{"hello"});
-request.poster = poster;
-request.on_output = [](RequestOutput output) {
-  if (!output.error.ok()) return ReportError(output.error);
-  ConsumeVector(output.embedding);
-};
-auto submitted = engine.Submit(std::move(request));
+auto submitted = engine.Submit(
+    Request::Embed(TextPrompt{"hello"}),
+    Delivery{poster, [](RequestOutput output) {
+      if (!output.error.ok()) return ReportError(output.error);
+      ConsumeVector(output.embedding);
+    }});
 if (!submitted.ok()) ReportError(submitted.status());
 ```
 
@@ -697,11 +713,9 @@ if (!submitted.ok()) ReportError(submitted.status());
 ```cpp
 if (disconnected.stop_requested()) co_return;
 
-auto request = Request::Generate(ChatPrompt{messages_json}, params);
-request.poster = MakeTaskPoster(connection);
-request.streaming = true;
-request.manual_ack = true;
-request.on_output = [response](RequestOutput output) {
+using Stream = Request::Generation::Stream;
+auto request = Request::Generate(ChatPrompt{messages_json}, params, Stream::kManualAck);
+auto delivery = Delivery{MakeTaskPoster(connection), [response](RequestOutput output) {
   if (!output.token_ids.empty()) {
     auto count = static_cast<std::int64_t>(output.token_ids.size());
     response->Enqueue(std::move(output.token_ids),
@@ -710,9 +724,9 @@ request.on_output = [response](RequestOutput output) {
                       });
   }
   if (output.Finished()) response->Finish(std::move(output));
-};
+}};
 
-auto submitted = engine.Submit(std::move(request));
+auto submitted = engine.Submit(std::move(request), std::move(delivery));
 if (!submitted.ok()) {
   if (!disconnected.stop_requested()) response->Reject(submitted.status());
   co_return;

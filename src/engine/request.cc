@@ -5,8 +5,18 @@
 
 namespace inferx {
 
-Request::Request(RequestId id, std::vector<TokenId> prompt,
-                 sampling::SamplingParams params, double arrival_time)
+Request Request::Generate(Input prompt, sampling::SamplingParams params,
+                          Generation::Stream stream) {
+  return {.prompt = std::move(prompt),
+          .task = Generation{.sampling = std::move(params), .stream = stream}};
+}
+
+Request Request::Embed(Input prompt) {
+  return {.prompt = std::move(prompt), .task = Embedding{}};
+}
+
+RequestState::RequestState(RequestId id, std::vector<TokenId> prompt,
+                           sampling::SamplingParams params, double arrival_time)
     : id_(id),
       all_token_ids_(std::move(prompt)),
       num_prompt_tokens_(static_cast<int>(all_token_ids_.size())),
@@ -18,7 +28,7 @@ Request::Request(RequestId id, std::vector<TokenId> prompt,
   }
 }
 
-Status Request::AppendOutput(absl::Span<const TokenId> token_ids) {
+Status RequestState::AppendOutput(absl::Span<const TokenId> token_ids) {
   if (status_ != RequestStatus::kRunning) {
     return FailedPreconditionError("Request ", id_,
                                    " is not running; cannot append output tokens");
@@ -29,7 +39,7 @@ Status Request::AppendOutput(absl::Span<const TokenId> token_ids) {
   return OkStatus();
 }
 
-Status Request::MarkRunning() {
+Status RequestState::MarkRunning() {
   if (status_ != RequestStatus::kWaiting) {
     return FailedPreconditionError("Request ", id_, " is not waiting");
   }
@@ -39,7 +49,7 @@ Status Request::MarkRunning() {
   return OkStatus();
 }
 
-Status Request::MarkWaiting() {
+Status RequestState::MarkWaiting() {
   if (status_ != RequestStatus::kPreempted) {
     return FailedPreconditionError("Request ", id_, " is not preempted");
   }
@@ -49,7 +59,7 @@ Status Request::MarkWaiting() {
   return OkStatus();
 }
 
-Status Request::Preempt() {
+Status RequestState::Preempt() {
   if (status_ != RequestStatus::kRunning) {
     return FailedPreconditionError("Request ", id_, " is not running");
   }
@@ -61,7 +71,7 @@ Status Request::Preempt() {
   return OkStatus();
 }
 
-Status Request::Finish(FinishReason reason, StopReason stop_reason) {
+Status RequestState::Finish(FinishReason reason, StopReason stop_reason) {
   if (IsFinished()) {
     return FailedPreconditionError("Request ", id_, " is already finished");
   }

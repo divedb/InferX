@@ -3,11 +3,63 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace inferx {
 namespace {
+
+static_assert(std::is_move_constructible_v<Request>);
+// A description, so it copies; only the delivery carries a move-only callback.
+static_assert(std::is_copy_constructible_v<Request>);
+static_assert(!std::is_copy_constructible_v<Delivery>);
+
+TEST(RequestTest, GeneratePreservesTextOptionsAndSampling) {
+  TextPrompt text{"hello"};
+  text.options.add_special_tokens = false;
+  sampling::SamplingParams params;
+  params.max_tokens = 7;
+  auto request = Request::Generate(std::move(text), params);
+  EXPECT_EQ(request.type(), Request::Type::kGenerate);
+  EXPECT_EQ(std::get<TextPrompt>(request.prompt).text, "hello");
+  EXPECT_FALSE(std::get<TextPrompt>(request.prompt).options.add_special_tokens);
+  ASSERT_TRUE(std::holds_alternative<Request::Generation>(request.task));
+  const auto& generation = std::get<Request::Generation>(request.task);
+  EXPECT_EQ(generation.sampling.max_tokens, 7u);
+  EXPECT_EQ(generation.stream, Request::Generation::Stream::kOff);
+}
+
+TEST(RequestTest, GeneratePassesTheStreamModeAndCopies) {
+  auto request = Request::Generate(TextPrompt{"hello"}, sampling::SamplingParams{},
+                                   Request::Generation::Stream::kManualAck);
+  request.cache_salt = "tenant-a";
+
+  Request copy = request;
+  EXPECT_EQ(copy.type(), Request::Type::kGenerate);
+  EXPECT_EQ(copy.cache_salt, "tenant-a");
+  EXPECT_EQ(std::get<TextPrompt>(copy.prompt).text, "hello");
+  ASSERT_TRUE(std::holds_alternative<Request::Generation>(copy.task));
+  EXPECT_EQ(std::get<Request::Generation>(copy.task).stream,
+            Request::Generation::Stream::kManualAck);
+}
+
+TEST(RequestTest, EmbedPreservesChatOptions) {
+  ChatPrompt chat;
+  chat.messages_json = "[]";
+  chat.options.add_generation_prompt = false;
+  auto request = Request::Embed(std::move(chat));
+  EXPECT_EQ(request.type(), Request::Type::kEmbedding);
+  EXPECT_EQ(std::get<ChatPrompt>(request.prompt).messages_json, "[]");
+  EXPECT_FALSE(std::get<ChatPrompt>(request.prompt).options.add_generation_prompt);
+  EXPECT_TRUE(std::holds_alternative<Request::Embedding>(request.task));
+}
+
+TEST(RequestTest, BothFactoriesAcceptTokenIds) {
+  const std::vector<TokenId> ids{42, 17};
+  EXPECT_EQ(std::get<std::vector<TokenId>>(Request::Generate(ids).prompt), ids);
+  EXPECT_EQ(std::get<std::vector<TokenId>>(Request::Embed(ids).prompt), ids);
+}
 
 std::vector<TokenId> Prompt(int count) {
   constexpr int kTokenIdOffset = 100;  // Arbitrary offset to avoid zero.
@@ -24,7 +76,7 @@ std::vector<TokenId> Prompt(int count) {
 TEST(RequestTest, ConstructionStartsWaitingWithPromptOnly) {
   using Seconds = std::chrono::duration<double>;
   const auto before = std::chrono::steady_clock::now();
-  Request request(7, Prompt(3));
+  RequestState request(7, Prompt(3));
   const auto after = std::chrono::steady_clock::now();
   EXPECT_EQ(request.GetRequestId(), 7u);
   EXPECT_EQ(request.GetStatus(), RequestStatus::kWaiting);
@@ -43,7 +95,7 @@ TEST(RequestTest, ConstructionStartsWaitingWithPromptOnly) {
 }
 
 TEST(RequestTest, AdmissionRequiresWaiting) {
-  Request request(1, Prompt(2));
+  RequestState request(1, Prompt(2));
   ASSERT_TRUE(request.MarkRunning().ok());
   EXPECT_EQ(request.GetStatus(), RequestStatus::kRunning);
   // Double admission is refused.
@@ -51,7 +103,7 @@ TEST(RequestTest, AdmissionRequiresWaiting) {
 }
 
 TEST(RequestTest, AppendOutputRequiresRunning) {
-  Request request(1, Prompt(2));
+  RequestState request(1, Prompt(2));
   const TokenId token = 42;
   // Waiting (never admitted) cannot accept tokens.
   EXPECT_EQ(request.AppendOutput(absl::MakeConstSpan(&token, 1)).code(),
@@ -64,7 +116,7 @@ TEST(RequestTest, AppendOutputRequiresRunning) {
 }
 
 TEST(RequestTest, ViewsShareTheSingleSequence) {
-  Request request(1, Prompt(2));
+  RequestState request(1, Prompt(2));
   ASSERT_TRUE(request.MarkRunning().ok());
   ASSERT_TRUE(request.AppendOutput(absl::MakeConstSpan(std::vector<TokenId>{7, 8})).ok());
   EXPECT_EQ(request.Prompt(), absl::MakeConstSpan(Prompt(2)));
@@ -76,7 +128,7 @@ TEST(RequestTest, ViewsShareTheSingleSequence) {
 }
 
 TEST(RequestTest, PreemptKeepsOutputAndResetsWatermark) {
-  Request request(1, Prompt(4));
+  RequestState request(1, Prompt(4));
   ASSERT_TRUE(request.MarkRunning().ok());
   ASSERT_TRUE(request.AppendOutput(absl::MakeConstSpan(std::vector<TokenId>{7, 8})).ok());
   request.SetNumComputedTokens(6);
@@ -96,7 +148,7 @@ TEST(RequestTest, PreemptKeepsOutputAndResetsWatermark) {
 }
 
 TEST(RequestTest, RequeueRequiresPreempted) {
-  Request request(1, Prompt(2));
+  RequestState request(1, Prompt(2));
   // Running -> kWaiting directly is illegal; preemption comes first.
   ASSERT_TRUE(request.MarkRunning().ok());
   EXPECT_EQ(request.MarkWaiting().code(), absl::StatusCode::kFailedPrecondition);
@@ -108,7 +160,7 @@ TEST(RequestTest, RequeueRequiresPreempted) {
 }
 
 TEST(RequestTest, FinishIsTerminalFromAnyNonTerminalState) {
-  Request aborted(1, Prompt(2));
+  RequestState aborted(1, Prompt(2));
   ASSERT_TRUE(aborted.Finish(FinishReason::kAborted).ok());
   EXPECT_EQ(aborted.GetStatus(), RequestStatus::kFinished);
   EXPECT_TRUE(aborted.IsFinished());
@@ -120,37 +172,37 @@ TEST(RequestTest, FinishIsTerminalFromAnyNonTerminalState) {
             absl::StatusCode::kFailedPrecondition);
 
   // Preempted requests can finish (aborted victims).
-  Request victim(2, Prompt(2));
+  RequestState victim(2, Prompt(2));
   ASSERT_TRUE(victim.MarkRunning().ok());
   ASSERT_TRUE(victim.Preempt().ok());
   ASSERT_TRUE(victim.Finish(FinishReason::kAborted).ok());
 }
 
 TEST(RequestTest, StopReasonRidesAlongWithFinish) {
-  Request request(1, Prompt(2));
+  RequestState request(1, Prompt(2));
   ASSERT_TRUE(request.Finish(FinishReason::kStopped, StopReason{std::string("done")}).ok());
   const StopReason& reason = request.GetStopReason();
   ASSERT_TRUE(std::holds_alternative<std::string>(reason));
   EXPECT_EQ(std::get<std::string>(reason), "done");
 
-  Request eos(2, Prompt(2));
+  RequestState eos(2, Prompt(2));
   ASSERT_TRUE(eos.Finish(FinishReason::kStopped, StopReason{TokenId{99}}).ok());
   EXPECT_EQ(std::get<TokenId>(eos.GetStopReason()), 99);
 
-  Request plain(3, Prompt(2));
+  RequestState plain(3, Prompt(2));
   ASSERT_TRUE(plain.Finish(FinishReason::kLengthCapped).ok());
   EXPECT_TRUE(std::holds_alternative<std::monostate>(plain.GetStopReason()));
 }
 
 TEST(RequestTest, CachedTokenCountRecordsFirstWinOnly) {
-  Request request(1, Prompt(8));
+  RequestState request(1, Prompt(8));
   request.SetNumCachedTokens(4);
   EXPECT_EQ(request.NumCachedTokens(), 4);
   // Later calls (after preemption re-adoption, say) never overwrite.
   request.SetNumCachedTokens(8);
   EXPECT_EQ(request.NumCachedTokens(), 4);
   // Negative values are ignored entirely, including as the first call.
-  Request fresh(2, Prompt(8));
+  RequestState fresh(2, Prompt(8));
   fresh.SetNumCachedTokens(-1);
   EXPECT_EQ(fresh.NumCachedTokens(), -1);
   fresh.SetNumCachedTokens(4);
@@ -160,13 +212,13 @@ TEST(RequestTest, CachedTokenCountRecordsFirstWinOnly) {
 TEST(RequestTest, MoveAssignmentTransfersState) {
   // The defaulted move assignment must exist and work: the scheduler's
   // swap-remove relies on it, and const members would have deleted it.
-  Request source(1, Prompt(2));
+  RequestState source(1, Prompt(2));
   ASSERT_TRUE(source.MarkRunning().ok());
   ASSERT_TRUE(source.AppendOutput(absl::MakeConstSpan(std::vector<TokenId>{7})).ok());
   source.SetCacheSalt("tenant-a");
   source.SetPriority(3);
 
-  Request target(2, Prompt(9));
+  RequestState target(2, Prompt(9));
   target = std::move(source);
   EXPECT_EQ(target.GetRequestId(), 1u);
   EXPECT_EQ(target.NumPromptTokens(), 2);
@@ -179,7 +231,7 @@ TEST(RequestTest, MoveAssignmentTransfersState) {
 TEST(RequestTest, SamplingParamsAndBoundsComeFromParams) {
   sampling::SamplingParams params;
   params.max_tokens = 5;
-  Request request(1, Prompt(2), params, 1.25);
+  RequestState request(1, Prompt(2), params, 1.25);
   EXPECT_EQ(request.MaxNewTokens(), 5);
   EXPECT_EQ(request.GetSamplingParams().max_tokens, 5u);
   EXPECT_DOUBLE_EQ(request.ArrivalTime(), 1.25);

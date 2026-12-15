@@ -96,9 +96,9 @@ TEST_F(SchedulerPreemptTest, PressurePreemptsNewestAndVictimResumes) {
   // Six blocks (24 tokens): each request needs five alone (8 prompt + 12
   // generated = 20 tokens), so they overflow only when running together.
   MakeScheduler(false, /*blocks=*/6);
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, Tokens(8), LongParams(12))).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, Tokens(8), LongParams(12))).ok());
   ASSERT_TRUE(Step());
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, Tokens(8), LongParams(12))).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, Tokens(8), LongParams(12))).ok());
   ASSERT_TRUE(Step());
   // Both decodes now grow one token per step until the pool runs dry.
   for (int i = 0; i < 100 && scheduler_->HasRequests(); ++i) ASSERT_TRUE(Step());
@@ -117,10 +117,10 @@ TEST_F(SchedulerPreemptTest, PressurePreemptsNewestAndVictimResumes) {
 
 TEST_F(SchedulerPreemptTest, PreemptedRequestReadoptsItsOwnCachedPrefix) {
   MakeScheduler(true, /*blocks=*/6);
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, Tokens(8), LongParams(12))).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, Tokens(8), LongParams(12))).ok());
   ASSERT_TRUE(Step());  // Prompt cached (two full blocks).
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, Tokens(8), LongParams(12))).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, Tokens(8), LongParams(12))).ok());
   ASSERT_TRUE(Step());
 
   // Grow both until request 2 (the newer) is preempted.
@@ -158,9 +158,9 @@ TEST_F(SchedulerPreemptTest, PreemptedVictimReplaysAcceptedOutput) {
   // output token -- so replay recomputes KV for exactly the tokens the
   // continuation attends over, and no old token is ever re-emitted.
   MakeScheduler(false, /*blocks=*/6);
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, Tokens(8), LongParams(12))).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, Tokens(8), LongParams(12))).ok());
   ASSERT_TRUE(Step());
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, Tokens(8), LongParams(16))).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, Tokens(8), LongParams(16))).ok());
   ASSERT_TRUE(Step());
 
   bool saw_preemption = false;
@@ -194,7 +194,7 @@ TEST_F(SchedulerPreemptTest, PreemptedVictimReplaysAcceptedOutput) {
   // Both complete; the victim's output continues past its preemption point
   // rather than restarting, and reports the preemption it suffered.
   int finished = 0;
-  std::optional<Request> victim;
+  std::optional<RequestState> victim;
   while (auto done = scheduler_->PopFinished()) {
     ++finished;
     if (done->GetRequestId() == 2) victim = std::move(*done);
@@ -211,8 +211,8 @@ TEST_F(SchedulerPreemptTest, RunnerStateWouldDropPreemptedRequests) {
   // The output contract: preempted ids ride along so the runner can forget
   // them (they return as fresh requests later).
   MakeScheduler(false, /*blocks=*/5);
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, Tokens(12), LongParams(4))).ok());
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, Tokens(8), LongParams(4))).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, Tokens(12), LongParams(4))).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, Tokens(8), LongParams(4))).ok());
 
   bool saw = false;
   for (int i = 0; i < 500 && scheduler_->HasRequests(); ++i) {

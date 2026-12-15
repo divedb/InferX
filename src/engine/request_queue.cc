@@ -6,7 +6,7 @@ namespace inferx {
 
 RequestQueue::RequestQueue(std::size_t capacity) : capacity_(capacity) {}
 
-Status RequestQueue::Push(Request request) {
+Status RequestQueue::Push(RequestState request) {
   if (requests_.size() >= capacity_) {
     return ResourceExhaustedError("waiting queue is full (capacity ",
                                   capacity_, ")");
@@ -15,23 +15,23 @@ Status RequestQueue::Push(Request request) {
   return OkStatus();
 }
 
-StatusOr<Request> RequestQueue::Pop() {
+StatusOr<RequestState> RequestQueue::Pop() {
   if (requests_.empty()) {
     return NotFoundError("waiting queue is empty");
   }
-  Request front = std::move(requests_.front());
+  RequestState front = std::move(requests_.front());
   requests_.pop_front();
   return front;
 }
 
-void RequestQueue::PushFront(Request request) {
+void RequestQueue::PushFront(RequestState request) {
   requests_.push_front(std::move(request));
 }
 
-std::optional<Request> RequestQueue::Erase(uint64_t request_id) {
+std::optional<RequestState> RequestQueue::Erase(uint64_t request_id) {
   for (auto it = requests_.begin(); it != requests_.end(); ++it) {
     if (it->GetRequestId() == request_id) {
-      Request removed = std::move(*it);
+      RequestState removed = std::move(*it);
       requests_.erase(it);
       return removed;
     }
@@ -39,8 +39,8 @@ std::optional<Request> RequestQueue::Erase(uint64_t request_id) {
   return std::nullopt;
 }
 
-Request* RequestQueue::Find(uint64_t request_id) {
-  for (Request& request : requests_) {
+RequestState* RequestQueue::Find(uint64_t request_id) {
+  for (RequestState& request : requests_) {
     if (request.GetRequestId() == request_id) return &request;
   }
   return nullptr;

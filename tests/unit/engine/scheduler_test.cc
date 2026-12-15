@@ -75,50 +75,50 @@ ModelRunnerOutput ResultFor(const SchedulerOutput& output, TokenId token) {
 
 TEST_F(SchedulerTest, OnlyFreshRequestsEnterTheWaitingQueue) {
   MakeScheduler(SchedulerConfig{});
-  auto reject = [&](Request request) {
+  auto reject = [&](RequestState request) {
     EXPECT_EQ(scheduler_->AddRequest(std::move(request)).code(),
               absl::StatusCode::kFailedPrecondition);
     EXPECT_FALSE(scheduler_->HasRequests());
   };
 
-  Request running{1, {1}};
+  RequestState running{1, {1}};
   ASSERT_TRUE(running.MarkRunning().ok());
   reject(std::move(running));
-  Request finished{1, {1}};
+  RequestState finished{1, {1}};
   ASSERT_TRUE(finished.Finish(FinishReason::kAborted).ok());
   reject(std::move(finished));
-  Request replay{1, {1}};
+  RequestState replay{1, {1}};
   ASSERT_TRUE(replay.MarkRunning().ok());
   ASSERT_TRUE(replay.Preempt().ok());
   ASSERT_TRUE(replay.MarkWaiting().ok());
   reject(std::move(replay));
-  Request paused{1, {1}};
+  RequestState paused{1, {1}};
   paused.SetPaused(true);
   reject(std::move(paused));
-  Request computed{1, {1}};
+  RequestState computed{1, {1}};
   computed.SetNumComputedTokens(1);
   reject(std::move(computed));
-  Request cached{1, {1}};
+  RequestState cached{1, {1}};
   cached.SetNumCachedTokens(0);
   reject(std::move(cached));
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request{1, {1}}).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState{1, {1}}).ok());
 }
 
 TEST_F(SchedulerTest, QueueOverflowDoesNotReserveRejectedId) {
   SchedulerConfig config;
   config.queue_capacity = 1;
   MakeScheduler(config);
-  ASSERT_TRUE(scheduler_->AddRequest(Request{1, {1}}).ok());
-  EXPECT_EQ(scheduler_->AddRequest(Request{2, {2}}).code(),
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState{1, {1}}).ok());
+  EXPECT_EQ(scheduler_->AddRequest(RequestState{2, {2}}).code(),
             absl::StatusCode::kResourceExhausted);
   ASSERT_TRUE(scheduler_->Schedule().ok());
-  EXPECT_TRUE(scheduler_->AddRequest(Request{2, {2}}).ok());
+  EXPECT_TRUE(scheduler_->AddRequest(RequestState{2, {2}}).ok());
 }
 
 TEST_F(SchedulerTest, IdReservedUntilFinishedRequestIsCollected) {
   MakeScheduler(SchedulerConfig{});
-  auto add = [&] { return scheduler_->AddRequest(Request{7, {1}}); };
+  auto add = [&] { return scheduler_->AddRequest(RequestState{7, {1}}); };
   ASSERT_TRUE(add().ok());
   EXPECT_EQ(add().code(), absl::StatusCode::kAlreadyExists);
   ASSERT_TRUE(scheduler_->Schedule().ok());
@@ -132,14 +132,14 @@ TEST_F(SchedulerTest, IdReservedUntilFinishedRequestIsCollected) {
 TEST_F(SchedulerTest, FailedAdmissionAndAbortDoNotLeakBlocks) {
   runtime_ = MakeRuntime(/*prefix=*/true, /*blocks=*/2);
   MakeScheduler(SchedulerConfig{});
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, std::vector<TokenId>(12, 1))).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, std::vector<TokenId>(12, 1))).ok());
   auto plan = scheduler_->Schedule();
   ASSERT_TRUE(plan.ok());
   EXPECT_TRUE(plan->scheduled.empty());
   EXPECT_EQ(runtime_->BlockPool()->FreeBlocks(), 2);
   EXPECT_EQ(scheduler_->AbortRequests({1}), std::vector<uint64_t>({1}));
   EXPECT_EQ(runtime_->BlockPool()->FreeBlocks(), 2);
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, {1, 2, 3, 4, 5})).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, {1, 2, 3, 4, 5})).ok());
   auto next = scheduler_->Schedule();
   ASSERT_TRUE(next.ok());
   ASSERT_EQ(next->scheduled_new_reqs.size(), 1);
@@ -154,7 +154,7 @@ TEST_F(SchedulerTest, AbortWaitingRequestFinishesIt) {
   // never arrived (found by EngineLoopTest.CancelBeforeExecution, see
   // docs/design_review.md §5.2).
   MakeScheduler(SchedulerConfig{});
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3})).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1, 2, 3})).ok());
   EXPECT_EQ(scheduler_->AbortRequests({1}), std::vector<uint64_t>({1}));
   auto finished = scheduler_->PopFinished();
   ASSERT_TRUE(finished.has_value());
@@ -165,7 +165,7 @@ TEST_F(SchedulerTest, AbortWaitingRequestFinishesIt) {
 
 TEST_F(SchedulerTest, DestructionReleasesActiveAllocations) {
   MakeScheduler(SchedulerConfig{});
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3})).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1, 2, 3})).ok());
   ASSERT_TRUE(scheduler_->Schedule().ok());
   EXPECT_LT(runtime_->BlockPool()->FreeBlocks(), runtime_->BlockPool()->NumBlocks());
   scheduler_.reset();
@@ -174,7 +174,7 @@ TEST_F(SchedulerTest, DestructionReleasesActiveAllocations) {
 
 TEST_F(SchedulerTest, PrefillSchedulesWholePromptAndGrantsBlocks) {
   MakeScheduler(SchedulerConfig{});
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3, 4, 5})).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1, 2, 3, 4, 5})).ok());
 
   StatusOr<SchedulerOutput> output = scheduler_->Schedule();
   ASSERT_TRUE(output.ok()) << output.status();
@@ -190,7 +190,7 @@ TEST_F(SchedulerTest, PrefillSchedulesWholePromptAndGrantsBlocks) {
 
 TEST_F(SchedulerTest, DecodeStepsScheduleOneTokenEach) {
   MakeScheduler(SchedulerConfig{});
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3})).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1, 2, 3})).ok());
 
   StatusOr<SchedulerOutput> prefill = scheduler_->Schedule();
   ASSERT_TRUE(prefill.ok());
@@ -209,7 +209,7 @@ TEST_F(SchedulerTest, FinishesAtTokenCapAndFreesBlocks) {
   MakeScheduler(SchedulerConfig{});
   sampling::SamplingParams params;
   params.max_tokens = 2;
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3}, params)).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1, 2, 3}, params)).ok());
 
   auto step = [&](TokenId token) {
     StatusOr<SchedulerOutput> output = scheduler_->Schedule();
@@ -220,7 +220,7 @@ TEST_F(SchedulerTest, FinishesAtTokenCapAndFreesBlocks) {
   ASSERT_TRUE(step(8).ok());   // Second sample hits the cap.
   EXPECT_FALSE(scheduler_->HasRequests());
 
-  std::optional<Request> finished = scheduler_->PopFinished();
+  std::optional<RequestState> finished = scheduler_->PopFinished();
   ASSERT_TRUE(finished.has_value());
   EXPECT_EQ(finished->Output(), std::vector<TokenId>({7, 8}));
   EXPECT_EQ(finished->GetFinishReason(), FinishReason::kLengthCapped);
@@ -237,7 +237,7 @@ TEST_F(SchedulerTest, FinishesOnEosUnlessIgnored) {
   MakeScheduler(SchedulerConfig{});
   sampling::SamplingParams params;
   params.max_tokens = 10;
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3}, params)).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1, 2, 3}, params)).ok());
 
   StatusOr<SchedulerOutput> prefill = scheduler_->Schedule();
   ASSERT_TRUE(prefill.ok());
@@ -249,7 +249,7 @@ TEST_F(SchedulerTest, FinishesOnEosUnlessIgnored) {
   sampling::SamplingParams ignoring;
   ignoring.max_tokens = 10;
   ignoring.ignore_eos = true;
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, {1, 2, 3}, ignoring)).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, {1, 2, 3}, ignoring)).ok());
   StatusOr<SchedulerOutput> again = scheduler_->Schedule();
   ASSERT_TRUE(again.ok());
   ASSERT_TRUE(scheduler_->UpdateFromOutput(*again, ResultFor(*again, kEos)).ok());
@@ -263,7 +263,7 @@ TEST_F(SchedulerTest, ExplicitStopsOverrideLengthAndReleaseCache) {
     params.max_tokens = 1;
     params.ignore_eos = true;
     if (!text_stop) params.stop_token_ids = {7};
-    ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3}, params)).ok());
+    ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1, 2, 3}, params)).ok());
     auto plan = scheduler_->Schedule();
     ASSERT_TRUE(plan.ok());
     auto result = ResultFor(*plan, 7);
@@ -282,7 +282,7 @@ TEST_F(SchedulerTest, MidPromptChunkSamplesAreDropped) {
   SchedulerConfig config;
   config.max_num_batched_tokens = 3;
   MakeScheduler(config);
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3, 4, 5})).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1, 2, 3, 4, 5})).ok());
 
   // Chunk 1 covers part of the prompt; its sample must not extend output.
   StatusOr<SchedulerOutput> chunk = scheduler_->Schedule();
@@ -302,8 +302,8 @@ TEST_F(SchedulerTest, BudgetCapsTokensAcrossRequests) {
   SchedulerConfig config;
   config.max_num_batched_tokens = 4;
   MakeScheduler(config);
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3})).ok());
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, {4, 5})).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1, 2, 3})).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, {4, 5})).ok());
 
   // Step 1: request 1's whole prompt (3 tokens) plus a 1-token first chunk
   // of request 2's prompt fills the budget exactly.
@@ -328,15 +328,15 @@ TEST_F(SchedulerTest, WaitingQueueRejectsWhenFull) {
   SchedulerConfig config;
   config.queue_capacity = 1;
   MakeScheduler(config);
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1})).ok());
-  EXPECT_EQ(scheduler_->AddRequest(Request(2, {2})).code(),
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1})).ok());
+  EXPECT_EQ(scheduler_->AddRequest(RequestState(2, {2})).code(),
             absl::StatusCode::kResourceExhausted);
   EXPECT_EQ(scheduler_->Stats().num_rejected, 1);
 }
 
 TEST_F(SchedulerTest, AbortFreesBlocksAndFinishesRequest) {
   MakeScheduler(SchedulerConfig{});
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, {1, 2, 3})).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, {1, 2, 3})).ok());
   StatusOr<SchedulerOutput> output = scheduler_->Schedule();
   ASSERT_TRUE(output.ok());
   EXPECT_LT(runtime_->BlockPool()->FreeBlocks(), runtime_->BlockPool()->NumBlocks());
@@ -344,7 +344,7 @@ TEST_F(SchedulerTest, AbortFreesBlocksAndFinishesRequest) {
   EXPECT_EQ(scheduler_->AbortRequests({1}), std::vector<uint64_t>({1}));
   EXPECT_FALSE(scheduler_->HasRequests());
   EXPECT_EQ(runtime_->BlockPool()->NumFreeBlocks(), runtime_->BlockPool()->NumBlocks());
-  std::optional<Request> aborted = scheduler_->PopFinished();
+  std::optional<RequestState> aborted = scheduler_->PopFinished();
   ASSERT_TRUE(aborted.has_value());
   EXPECT_EQ(aborted->GetFinishReason(), FinishReason::kAborted);
 }

@@ -139,7 +139,7 @@ class EngineLoopTest : public ::testing::Test {
                        std::uint32_t max_tokens, TaskPoster poster) {
     sampling::SamplingParams params;
     params.max_tokens = max_tokens;
-    Request request{id, std::move(prompt), std::move(params)};
+    RequestState request{id, std::move(prompt), std::move(params)};
     return loop_->Submit(std::move(request), std::move(poster)).value();
   }
 
@@ -392,7 +392,7 @@ TEST_F(EngineLoopTest, CancelledDuplicateCannotAbortOriginalStream) {
 }
 
 TEST_F(EngineLoopTest, InvalidStateRejectedWithoutRegisteringProducer) {
-  Request request{4, {1, 2}};
+  RequestState request{4, {1, 2}};
   ASSERT_TRUE(request.MarkRunning().ok());
   auto stream = loop_->Submit(std::move(request), InlinePoster());
   ASSERT_TRUE(stream.ok());
@@ -452,7 +452,7 @@ TEST_F(EngineLoopTest, CommandQueueFullRejectsSubmit) {
 
   RequestStream first = Submit(1, {1}, /*max_tokens=*/1, InlinePoster());
   // Reusing the ID here catches accidental aborts from a rejected stream.
-  auto overflow = loop_->Submit(Request{1, {2}},
+  auto overflow = loop_->Submit(RequestState{1, {2}},
                                 InlinePoster());
   ASSERT_FALSE(overflow.ok());
   EXPECT_EQ(overflow.status().code(), absl::StatusCode::kResourceExhausted);
@@ -477,7 +477,7 @@ TEST_F(EngineLoopTest, StopFailsPendingAndLiveStreams) {
   // Later submits are rejected outright — draining the stop stopped
   // the queue itself.
   const Status rejected =
-      loop_->queue().Push(SubmitCommand{Request{2, {1}}, RequestStreamProducer{InlinePoster()}});
+      loop_->queue().Push(SubmitCommand{RequestState{2, {1}}, RequestStreamProducer{InlinePoster()}});
   EXPECT_EQ(rejected.code(), absl::StatusCode::kFailedPrecondition);
 
   // The live stream gets a shutdown terminal (exit cleanup happens in
@@ -646,7 +646,7 @@ TEST_F(EngineLoopTest, RunFiresFailureHookAndFailsAllOnFatalError) {
   EXPECT_EQ(terminal->error.message(), "injected executor failure");
   // The queue rejects submits after a fatal exit.
   const Status rejected =
-      loop_->queue().Push(SubmitCommand{Request{9, {1}}, RequestStreamProducer{InlinePoster()}});
+      loop_->queue().Push(SubmitCommand{RequestState{9, {1}}, RequestStreamProducer{InlinePoster()}});
   EXPECT_EQ(rejected.code(), absl::StatusCode::kFailedPrecondition);
 }
 

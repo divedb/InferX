@@ -107,7 +107,7 @@ TEST_F(SchedulerPrefixTest, IdenticalPromptSkipsCachedBlocks) {
   MakeScheduler(true);
   const std::vector<TokenId> prompt = Tokens(12);
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, prompt, ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, prompt, ShortParams())).ok());
   RunToCompletion();
   // Three full prompt blocks + the blocks the decode tail needed are cached;
   // the release kept their bytes out of the free list.
@@ -118,7 +118,7 @@ TEST_F(SchedulerPrefixTest, IdenticalPromptSkipsCachedBlocks) {
   // The second, identical request must adopt the cached prefix: its first
   // step schedules only the uncapped tail (the n-1 rule keeps one block
   // worth of tokens: 12 tokens - 8 cached = 4 scheduled).
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, prompt, ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, prompt, ShortParams())).ok());
   auto plan = scheduler_->Schedule();
   ASSERT_TRUE(plan.ok()) << plan.status();
   ASSERT_EQ(plan->scheduled_new_reqs.size(), 1u);
@@ -146,11 +146,11 @@ TEST_F(SchedulerPrefixTest, FullPromptHitStillRecomputesTheLastToken) {
   // Exactly one block: the cap must force a recompute of the final token.
   const std::vector<TokenId> prompt = Tokens(4);
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, prompt, ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, prompt, ShortParams())).ok());
   RunToCompletion();
   ASSERT_TRUE(scheduler_->PopFinished().has_value());
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, prompt, ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, prompt, ShortParams())).ok());
   auto plan = scheduler_->Schedule();
   ASSERT_TRUE(plan.ok()) << plan.status();
   // A four-token prompt whose only block is cached still schedules 4 tokens:
@@ -163,13 +163,13 @@ TEST_F(SchedulerPrefixTest, SaltedRequestSharesNothing) {
   MakeScheduler(true);
   const std::vector<TokenId> prompt = Tokens(12);
 
-  Request salted(1, prompt, ShortParams());
+  RequestState salted(1, prompt, ShortParams());
   salted.SetCacheSalt("tenant-a");
   ASSERT_TRUE(scheduler_->AddRequest(std::move(salted)).ok());
   RunToCompletion();
   ASSERT_TRUE(scheduler_->PopFinished().has_value());
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, prompt, ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, prompt, ShortParams())).ok());
   auto plan = scheduler_->Schedule();
   ASSERT_TRUE(plan.ok()) << plan.status();
   // Unsalted prompt sees no salted cache: full recompute.
@@ -183,7 +183,7 @@ TEST_F(SchedulerPrefixTest, PrefillChunksEndOnBlockBoundariesWhenCached) {
   runtime_ = MakeRuntime(/*prefix=*/true, /*blocks=*/64);
   scheduler_ = std::make_unique<Scheduler>(config, std::vector<TokenId>{kEos}, *runtime_);
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, Tokens(12), ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, Tokens(12), ShortParams())).ok());
   std::vector<int> chunk_sizes;
   while (scheduler_->HasRequests()) {
     ASSERT_TRUE(ScheduleOnce());
@@ -201,7 +201,7 @@ TEST_F(SchedulerPrefixTest, ChunkAlignmentOffWithoutCaching) {
   runtime_ = MakeRuntime(/*prefix=*/false, /*blocks=*/64);
   scheduler_ = std::make_unique<Scheduler>(config, std::vector<TokenId>{kEos}, *runtime_);
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, Tokens(12), ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, Tokens(12), ShortParams())).ok());
   std::vector<int> chunk_sizes;
   while (scheduler_->HasRequests()) {
     ASSERT_TRUE(ScheduleOnce());
@@ -214,11 +214,11 @@ TEST_F(SchedulerPrefixTest, HitAccountingIsTokenGranular) {
   MakeScheduler(true);
   const std::vector<TokenId> prompt = Tokens(12);
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, prompt, ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, prompt, ShortParams())).ok());
   RunToCompletion();
   ASSERT_TRUE(scheduler_->PopFinished().has_value());
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, prompt, ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, prompt, ShortParams())).ok());
   RunToCompletion();
 
   const SchedulerStats stats = scheduler_->Stats();
@@ -232,12 +232,12 @@ TEST_F(SchedulerPrefixTest, DisabledCachingRecomputesEverything) {
   MakeScheduler(false);
   const std::vector<TokenId> prompt = Tokens(12);
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(1, prompt, ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(1, prompt, ShortParams())).ok());
   RunToCompletion();
   const int64_t free_after_first = runtime_->BlockPool()->FreeBlocks();
   EXPECT_EQ(free_after_first, runtime_->BlockPool()->NumBlocks());  // Everything returned.
 
-  ASSERT_TRUE(scheduler_->AddRequest(Request(2, prompt, ShortParams())).ok());
+  ASSERT_TRUE(scheduler_->AddRequest(RequestState(2, prompt, ShortParams())).ok());
   auto plan = scheduler_->Schedule();
   ASSERT_TRUE(plan.ok()) << plan.status();
   EXPECT_EQ(plan->scheduled_new_reqs[0].num_computed_tokens, 0);

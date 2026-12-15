@@ -72,7 +72,7 @@ StatusOr<std::vector<TokenId>> Generate(ModelRunner& runner,
   sampling::SamplingParams params;
   params.temperature = 0;
   params.max_tokens = max_tokens;
-  INFERX_RETURN_IF_ERROR(scheduler.AddRequest(Request(7, prompt, params)));
+  INFERX_RETURN_IF_ERROR(scheduler.AddRequest(RequestState(7, prompt, params)));
 
   std::vector<TokenId> output;
   while (scheduler.HasRequests()) {

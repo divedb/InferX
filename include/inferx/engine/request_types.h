@@ -33,7 +33,7 @@ enum class RequestStatus : std::uint8_t {
 
 /// \brief Represents the reason a request finished, if its status is kFinished.
 ///
-/// This is the one finish vocabulary: the scheduler records it on Request,
+/// This is the one finish vocabulary: the scheduler records it on RequestState,
 /// and the serving boundary reports it verbatim in TerminalEvent
 /// (kStopped/kLengthCapped are successes, kAborted a cancellation, kError a
 /// failure).

@@ -1,6 +1,3 @@
-/// \file
-/// \brief Bounded waiting queue for requests (plan.md D3/D14).
-
 #ifndef INFERX_ENGINE_REQUEST_QUEUE_H_
 #define INFERX_ENGINE_REQUEST_QUEUE_H_
 
@@ -32,7 +29,7 @@ class RequestQueue {
   ///
   /// \param request The request to enqueue.
   /// \return        OK, or ResourceExhausted when the queue is full.
-  Status Push(Request request);
+  Status Push(RequestState request);
 
   /// \brief Re-queues a request at the head, ahead of older arrivals.
   ///
@@ -40,12 +37,12 @@ class RequestQueue {
   /// admit; capacity checks are skipped because the queue just shrank.
   ///
   /// \param request The request to put back.
-  void PushFront(Request request);
+  void PushFront(RequestState request);
 
   /// \brief Dequeues the oldest request.
   ///
   /// \return The request, or NotFound when the queue is empty.
-  StatusOr<Request> Pop();
+  StatusOr<RequestState> Pop();
 
   /// \brief Removes a queued request by id.
   ///
@@ -54,7 +51,7 @@ class RequestQueue {
   ///                   queued. The caller owns finishing the removed
   ///                   request — dropping it silently would strand
   ///                   every consumer waiting on its terminal.
-  std::optional<Request> Erase(uint64_t request_id);
+  std::optional<RequestState> Erase(uint64_t request_id);
 
   /// \brief Finds a queued request by id (the scheduler's backpressure
   ///        resume path). Borrowed — invalid after the next queue
@@ -62,11 +59,11 @@ class RequestQueue {
   ///
   /// \param request_id The request to find.
   /// \return           The queued request, or nullptr.
-  Request* Find(uint64_t request_id);
+  RequestState* Find(uint64_t request_id);
 
   /// \brief True when some queued request is not backpressure-paused.
   bool HasUnpaused() const {
-    for (const Request& request : requests_) {
+    for (const RequestState& request : requests_) {
       if (!request.IsPaused()) return true;
     }
     return false;
@@ -80,7 +77,7 @@ class RequestQueue {
   std::size_t capacity() const { return capacity_; }
 
  private:
-  std::deque<Request> requests_;
+  std::deque<RequestState> requests_;
   std::size_t capacity_ = 0;
 };
 

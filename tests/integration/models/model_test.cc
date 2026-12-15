@@ -61,7 +61,7 @@ StatusOr<Generation> Generate(const std::vector<TokenId>& prompt, int max_tokens
   sampling::SamplingParams params;
   params.temperature = 0;  // Greedy: the trace was recorded greedily.
   params.max_tokens = max_tokens;
-  INFERX_RETURN_IF_ERROR(scheduler.AddRequest(Request(1, prompt, params)));
+  INFERX_RETURN_IF_ERROR(scheduler.AddRequest(RequestState(1, prompt, params)));
 
   Generation generation{std::move(runner), {}};
   while (scheduler.HasRequests()) {
