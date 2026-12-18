@@ -457,7 +457,6 @@ StatusOr<TokenizeRpc> ParseTokenizeRequest(std::string_view body) {
   if (has_text) {
     TextPrompt text;
     INFERX_RETURN_IF_ERROR(ReadString(root, "text", &text.text));
-    text.options.add_special_tokens = add_special_tokens;
     request.prompt = std::move(text);
   } else {
     if (!root["messages"].isArray()) {
@@ -465,6 +464,7 @@ StatusOr<TokenizeRpc> ParseTokenizeRequest(std::string_view body) {
     }
     request.prompt = ChatPrompt{DumpJson(root["messages"])};
   }
+  request.encode_options.add_special_tokens = add_special_tokens;
   return request;
 }
 

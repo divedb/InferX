@@ -15,15 +15,12 @@ static_assert(std::is_move_constructible_v<Request>);
 static_assert(std::is_copy_constructible_v<Request>);
 static_assert(!std::is_copy_constructible_v<Delivery>);
 
-TEST(RequestTest, GeneratePreservesTextOptionsAndSampling) {
-  TextPrompt text{"hello"};
-  text.options.add_special_tokens = false;
+TEST(RequestTest, GeneratePreservesTextAndSampling) {
   sampling::SamplingParams params;
   params.max_tokens = 7;
-  auto request = Request::Generate(std::move(text), params);
+  auto request = Request::Generate(TextPrompt{"hello"}, params);
   EXPECT_EQ(request.type(), Request::Type::kGenerate);
   EXPECT_EQ(std::get<TextPrompt>(request.prompt).text, "hello");
-  EXPECT_FALSE(std::get<TextPrompt>(request.prompt).options.add_special_tokens);
   ASSERT_TRUE(std::holds_alternative<Request::Generation>(request.task));
   const auto& generation = std::get<Request::Generation>(request.task);
   EXPECT_EQ(generation.sampling.max_tokens, 7u);
@@ -57,8 +54,13 @@ TEST(RequestTest, EmbedPreservesChatOptions) {
 
 TEST(RequestTest, BothFactoriesAcceptTokenIds) {
   const std::vector<TokenId> ids{42, 17};
-  EXPECT_EQ(std::get<std::vector<TokenId>>(Request::Generate(ids).prompt), ids);
-  EXPECT_EQ(std::get<std::vector<TokenId>>(Request::Embed(ids).prompt), ids);
+  EXPECT_EQ(std::get<TokensPrompt>(Request::Generate(TokensPrompt{ids}).prompt)
+                .prompt_token_ids,
+            ids);
+  EXPECT_EQ(
+      std::get<TokensPrompt>(Request::Embed(TokensPrompt{ids}).prompt)
+          .prompt_token_ids,
+      ids);
 }
 
 std::vector<TokenId> Prompt(int count) {

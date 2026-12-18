@@ -43,7 +43,7 @@ struct Delivery {
 /// switches.
 struct Request {
   enum class Type { kGenerate, kEmbedding };
-  using Input = std::variant<TextPrompt, ChatPrompt, std::vector<TokenId>>;
+  using Input = Prompt;
 
   /// \brief A generation task.
   struct Generation {

@@ -33,12 +33,17 @@ class EncodeAwaitable {
 
  private:
   friend class TokenizerService;
-  EncodeAwaitable(TokenizerService& service, Prompt prompt, TaskPoster poster)
-      : service_(service), prompt_(std::move(prompt)), poster_(std::move(poster)) {}
+  EncodeAwaitable(TokenizerService& service, Prompt prompt, TaskPoster poster,
+                  EncodeOptions options)
+      : service_(service),
+        prompt_(std::move(prompt)),
+        poster_(std::move(poster)),
+        options_(options) {}
 
   TokenizerService& service_;
   Prompt prompt_;
   TaskPoster poster_;
+  EncodeOptions options_;
   StatusOr<std::vector<TokenId>> result_{std::vector<TokenId>{}};
 };
 
@@ -55,7 +60,14 @@ class TokenizerService {
   TokenizerService(const TokenizerService&) = delete;
   TokenizerService& operator=(const TokenizerService&) = delete;
 
-  [[nodiscard]] EncodeAwaitable EncodeAsync(Prompt prompt, TaskPoster poster);
+  /// \brief Encodes a prompt on a pool worker and resumes the awaiting
+  ///        coroutine through `poster`.
+  ///
+  /// `options` applies to TextPrompt; a ChatPrompt is always rendered and
+  /// encoded without adding special tokens, and a TokensPrompt passes
+  /// through after range validation.
+  [[nodiscard]] EncodeAwaitable EncodeAsync(Prompt prompt, TaskPoster poster,
+                                            EncodeOptions options = {});
   StatusOr<std::string> Decode(std::span<const TokenId> ids,
                                bool skip_special_tokens = true);
   /// Use the decoder on its creating thread for one generation session.

@@ -26,8 +26,9 @@ TokenizerService::TokenizerService(std::unique_ptr<TokenizerPool> pool)
 
 TokenizerService::~TokenizerService() = default;
 
-EncodeAwaitable TokenizerService::EncodeAsync(Prompt prompt, TaskPoster poster) {
-  return EncodeAwaitable(*this, std::move(prompt), std::move(poster));
+EncodeAwaitable TokenizerService::EncodeAsync(Prompt prompt, TaskPoster poster,
+                                              EncodeOptions options) {
+  return EncodeAwaitable(*this, std::move(prompt), std::move(poster), options);
 }
 
 bool EncodeAwaitable::await_suspend(std::coroutine_handle<> waiter) {
@@ -37,6 +38,7 @@ bool EncodeAwaitable::await_suspend(std::coroutine_handle<> waiter) {
   }
   EncodeJob job;
   job.prompt = std::move(prompt_);
+  job.options = options_;
   job.on_done = [this, waiter, post = std::move(poster_.post)](
                     StatusOr<std::vector<TokenId>> result) {
     result_ = std::move(result);

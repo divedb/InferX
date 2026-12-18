@@ -113,13 +113,33 @@ void TokenizerPool::WorkerLoop(std::shared_ptr<Tokenizer> tokenizer) {
   }
 }
 
+namespace {
+
+StatusOr<std::vector<TokenId>> CheckTokenIds(const TokensPrompt& prompt,
+                                             const Tokenizer& tokenizer) {
+  const TokenId max_id = tokenizer.MaxTokenId();
+  for (const TokenId id : prompt.prompt_token_ids) {
+    if (id < 0 || id > max_id) {
+      return InvalidArgumentError("token id ", id, " is out of range [0, ",
+                                  max_id, "]");
+    }
+  }
+  return prompt.prompt_token_ids;
+}
+
+}  // namespace
+
 void TokenizerPool::Process(EncodeJob& job, const Tokenizer& tokenizer) {
   if (auto status = ValidatePrompt(job.prompt); !status.ok()) {
     job.on_done(std::move(status));
     return;
   }
   if (const auto* text = std::get_if<TextPrompt>(&job.prompt)) {
-    job.on_done(tokenizer.Encode(text->text, text->options));
+    job.on_done(tokenizer.Encode(text->text, job.options));
+    return;
+  }
+  if (const auto* tokens = std::get_if<TokensPrompt>(&job.prompt)) {
+    job.on_done(CheckTokenIds(*tokens, tokenizer));
     return;
   }
 
@@ -129,7 +149,9 @@ void TokenizerPool::Process(EncodeJob& job, const Tokenizer& tokenizer) {
     job.on_done(std::move(rendered).status());
     return;
   }
-  auto options = chat.encode_options;
+  // Chat templates supply their own special tokens; truncation options
+  // still apply to the rendered text.
+  auto options = job.options;
   options.add_special_tokens = false;
   job.on_done(tokenizer.Encode(*rendered, options));
 }

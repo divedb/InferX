@@ -1,6 +1,6 @@
 # InferX 请求链路目标 API 与使用示例
 
-[快速开始](#快速开始) · [组件分工](#组件分工) · [约定](#约定) · [直接提交请求](#直接提交请求) · [Engine](#engine) · [Generate](#generate) · [Submit](#submit) · [Request](#request) · [Delivery](#delivery) · [RequestOutput](#requestoutput) · [RequestHandle](#requesthandle) · [RequestState](#requeststate) · [TaskPoster 与 TokenizerService](#taskposter-与-tokenizerservice) · [EngineLoop](#engineloop) · [Scheduler](#scheduler) · [RequestQueue](#requestqueue) · [StepExecutor](#stepexecutor) · [文件组织](#文件组织) · [HTTP 服务](#http-服务) · [使用示例](#使用示例) · [暂不提供](#暂不提供)
+[快速开始](#快速开始) · [组件分工](#组件分工) · [约定](#约定) · [直接提交请求](#直接提交请求) · [Engine](#engine) · [Generate](#generate) · [Submit](#submit) · [Request](#request) · [Delivery](#delivery) · [RequestOutput](#requestoutput) · [RequestHandle](#requesthandle) · [RequestState](#requeststate) · [TaskPoster 与 TokenizerService](#taskposter-与-tokenizerservice) · [EngineLoop](#engineloop) · [OutputProcessor](#outputprocessor) · [Scheduler](#scheduler) · [RequestQueue](#requestqueue) · [StepExecutor](#stepexecutor) · [文件组织](#文件组织) · [HTTP 服务](#http-服务) · [使用示例](#使用示例) · [暂不提供](#暂不提供)
 
 本文描述目标 API，省略命名空间、头文件和部分私有成员。普通 C++ 程序用 `Engine::Generate` 直接获取文本。HTTP 服务和需要自行控制 token、取消或背压的调用方使用 `Engine::Submit`。
 
@@ -40,18 +40,19 @@ int main(int argc, char** argv) {
 
 ```text
 Engine::Generate ──▶ Engine::Submit ◀── HTTP / 异步调用方
-                           │
+                           │  InputProcessor：校验 → 编码 → RequestState
                   TokenizerService（输入 token ID 时跳过编码）
                            │
                       RequestState
                            │
                        EngineLoop
-                      ├─ Scheduler      生成计划、更新请求和 KV
-                      ├─ StepExecutor   调用 ModelRunner
+                      ├─ Scheduler        生成计划、更新请求和 KV
+                      ├─ StepExecutor     调用 ModelRunner
+                      ├─ OutputProcessor  请求级输出状态，装配 RequestOutput
                       └─ TaskPoster ──▶ on_output(RequestOutput)
 ```
 
-两个 `Generate` 重载都复用 `Submit` 的受理、调度和终态交付流程。`EngineLoop` 管理调度线程和输出交付，`Scheduler` 在该线程内决定本步执行哪些请求。`TaskPoster` 和 `StepExecutor` 都是函数类型。
+两个 `Generate` 重载都复用 `Submit` 的受理、调度和终态交付流程。`EngineLoop` 管理调度线程和输出交付，`Scheduler` 在该线程内决定本步执行哪些请求。`TaskPoster` 和 `StepExecutor` 都是函数类型。入口侧的输入处理（校验、可选编码、构造 `RequestState`）和出口侧的 `OutputProcessor`（请求级输出状态、`RequestOutput` 装配）分别对应 vLLM 的 `Processor` 和 `OutputProcessor` 角色。
 
 | 类型 | 使用范围 | 职责 |
 |---|---|---|
@@ -60,6 +61,7 @@ Engine::Generate ──▶ Engine::Submit ◀── HTTP / 异步调用方
 | `RequestHandle` | 公共 | 查询请求 ID、取消请求、确认流式增量 |
 | `RequestOutput` | 公共 | 持有一批输出、累计用量、结束原因和错误 |
 | `RequestState` | 引擎内部 | 保存已编码的 token、调度状态和 KV 计算进度 |
+| `OutputProcessor` | 引擎内部 | 维护请求级输出状态，把步骤结果装配为 `RequestOutput` |
 
 ## 约定
 
@@ -103,7 +105,8 @@ Engine::Generate ──▶ Engine::Submit ◀── HTTP / 异步调用方
 
 ### 请求 ID
 
-- 引擎路径由 `Engine::Submit` 在提交编码或调度前分配 ID。生成和向量请求共用从 1 递增的序列，允许同步拒绝留下空号。返回句柄和每次输出使用同一 ID。
+- `Request::request_id` 是可选的调用方生成 ID（对应 vLLM 的 `request_id`），非空时在当前引擎内必须唯一，重复时 `Submit` 返回 `InvalidArgument`；HTTP 层用它回填 OpenAI 响应的 `id` 字段。为空时 `Engine::Submit` 在提交编码或调度前分配内部 ID。
+- 内部 ID 由生成和向量请求共用，从 1 递增，允许同步拒绝留下空号。返回句柄和每次输出使用同一内部 ID；`request_id` 只随 `RequestOutput` 回显，不参与引擎内部标识。
 - 直接测试调度器时由测试代码在构造 `RequestState` 时指定，必须非 0，并且在同一个 `Scheduler` 内唯一。
 
 ## 直接提交请求
@@ -181,11 +184,11 @@ class Engine {
 
 #### Generate
 
-两个重载都接受 `TextPrompt` 或 `ChatPrompt`。`Engine::Generate` 阻塞调用线程直到本次生成结束。`Request::Generate` 只构造请求，供异步调用方配置。
+两个重载都接受 `Prompt` 的全部三种输入（`TextPrompt`、`TokensPrompt`、`ChatPrompt`）。`Engine::Generate` 阻塞调用线程直到本次生成结束。`Request::Generate` 只构造请求，供异步调用方配置。
 
 - 完整文本重载通过流式重载拼接所有片段，成功时返回完整字符串，零输出时返回空字符串。失败时返回错误状态。
 - 流式重载在调用线程串行调用 `on_text`，只交付非空片段。`std::string_view` 仅在本次回调内有效。回调不得抛异常，返回 `OkStatus()` 继续生成，返回非 OK 则提前结束消费。空回调在提交前返回 `InvalidArgumentError`。
-- 每次调用在当前线程创建一个 `StreamDetokenizer`。创建失败时直接返回错误。将 `Prompt` 中具体的文本或聊天输入移入 `Request::Generate`，以 `Generation::Stream::kAuto` 启用流式输出和自动确认，再连同携带内部 `poster`、`on_output` 的 `Delivery` 调用一次 `Submit`。同步拒绝时立即返回该状态。
+- 每次调用在当前线程创建一个 `StreamDetokenizer`。创建失败时直接返回错误。将 `Prompt` 中具体的文本、token ID 或聊天输入移入 `Request::Generate`，以 `Generation::Stream::kAuto` 启用流式输出和自动确认，再连同携带内部 `poster`、`on_output` 的 `Delivery` 调用一次 `Submit`。同步拒绝时立即返回该状态。
 - 内部 `poster` 把任务放入本次调用的 FIFO 队列并唤醒调用线程。调用线程用条件变量等待任务，在锁外执行解码和用户回调。每次调用无需创建执行器线程。每批任务返回后自动确认 token，慢消费者沿用现有背压限制。
 - 每批先用 `Feed` 处理新增 token，包括终态中的最后一批。成功结束时再调用一次 `Flush`，交付剩余内容。生成失败时返回 `output.error`，已交付的文本保留。
 - `on_text` 返回错误时保存首个错误，若请求尚未结束则调用 `Cancel()`。后续任务照常消费到终态，不再调用 `on_text`。若最后一批或 `Flush` 时出错，本次终态处理完即可返回原错误。`Generate` 返回后不会再访问调用方的回调状态。
@@ -196,13 +199,14 @@ class Engine {
 `Submit` 可从任意线程调用，按以下顺序处理。
 
 1. 引擎已停止时返回 `UnavailableError`。
-2. 校验 `delivery` 中的 `poster`、`on_output`，以及请求的输入。仅生成请求校验采样参数。无效参数返回 `InvalidArgumentError`。
+2. 校验 `delivery` 中的 `poster`、`on_output`，以及请求的输入。仅生成请求校验采样参数。非空 `request_id` 与在途请求重复时同样返回 `InvalidArgumentError`。
 3. 分配 ID，记录到达时间，创建句柄和交付上下文。根据输入类型选择下面两条路径之一。
 
    - 直接输入 token ID 时，同步校验 token 范围和上下文长度，构造 `RequestState` 并调用 `EngineLoop::Submit`。入队成功即受理，失败则直接返回错误。
    - 文本和聊天输入调用 `SubmitEncode`，同步拒绝时直接返回错误，编码任务入队成功即受理。编码完成后校验 token 和上下文长度，构造 `RequestState` 并调用 `EngineLoop::Submit`。此路径中编码失败、校验失败和循环拒绝入队均通过 `on_output` 交付终态。
 
 - 两种输入路径共用编码后的校验规则。生成请求按提示词长度加 `sampling.max_tokens` 校验上下文，向量请求只计算提示词长度。
+- 步骤 2 和 3 构成引擎的输入处理段（input processing）：校验 → 可选编码 → 构造 `RequestState`，对应 vLLM 的 `Processor` 角色；`TokenizerService` 是它的编码后端。
 
 #### 监控与故障
 
@@ -215,13 +219,14 @@ class Engine {
 ```cpp
 struct Request {
   enum class Type { kGenerate, kEmbedding };
-  using Input = std::variant<TextPrompt, ChatPrompt, std::vector<TokenId>>;
+  using Input = Prompt;  // TextPrompt | TokensPrompt | ChatPrompt
 
   struct Generation {
     enum class Stream : std::uint8_t { kOff, kAuto, kManualAck };
 
     sampling::SamplingParams sampling{};
     Stream stream = Stream::kOff;
+    std::optional<TokenId> eos_token_id;  // 覆盖分词器 EOS；空则用默认值
   };
 
   struct Embedding {};
@@ -231,14 +236,18 @@ struct Request {
   static Request Embed(Input prompt);
 
   Input prompt;
+  std::string request_id;      // 可选调用方 ID；空则由引擎分配
   std::string cache_salt;
+  int priority = 0;            // 值小者先调度，相同按到达时间
   std::variant<Generation, Embedding> task;
 
   Type type() const noexcept;  // 由 task 推导
 };
 ```
 
-- `Request::Generate` 构造生成任务，`Request::Embed` 构造向量任务。两者都支持文本、聊天消息和 token ID。文本和聊天输入保留原有编码选项，`cache_salt` 用于隔离前缀缓存。
+- `Request::Generate` 构造生成任务，`Request::Embed` 构造向量任务。两者都支持文本、token ID 和聊天消息。`Input` 即 `Prompt` union：`TextPrompt` 和 `TokensPrompt` 是纯输入数据；`ChatPrompt` 携带聊天模板选项。编码选项（特殊 token、截断）不属于 prompt，是 `TokenizerService::EncodeAsync` 的参数。`cache_salt` 用于隔离前缀缓存。
+- `request_id`、`eos_token_id`、`priority` 和 `cache_salt` 对齐 vLLM `EngineCoreRequest` 的字段词汇表。`Generation::Stream` 是 InferX 的交付扩展，vLLM 无对应物。
+- `Generation::eos_token_id` 非空时在停止判断中取代全局 EOS 集合；为空时沿用 `Scheduler` 构造时传入的集合。
 - `task` 是 `std::variant<Generation, Embedding>`。向量任务只有一个空的 `Embedding`，不可能带上采样参数或流式选项；`Generation::Stream` 取代原来互相约束的 `streaming` 和 `manual_ack` 两个开关。
 - `Request` 只描述要计算什么：没有 ID、引擎状态和回调，可以拷贝。区分任务时读 `type()`，它由 `task` 推导，不单独保存。输出回调放在 `Delivery` 中随 `Submit` 传入。
 
@@ -266,6 +275,7 @@ enum class FinishReason : std::uint8_t { kStopped, kLengthCapped, kAborted, kErr
 
 struct RequestOutput {
   RequestId id = 0;
+  std::string request_id;      // Request 携带的调用方 ID，可为空
   std::vector<TokenId> token_ids;
   std::vector<float> embedding;
 
@@ -336,7 +346,8 @@ class RequestState {
  public:
   RequestState(RequestId id, std::vector<TokenId> tokens, Request::Type type,
                sampling::SamplingParams sampling = {},
-               std::string cache_salt = {}, double arrival_time = 0.0);
+               std::string cache_salt = {}, int priority = 0,
+               double arrival_time = 0.0);
   RequestState(RequestState&&) noexcept;
   RequestState& operator=(RequestState&&) noexcept;
   RequestState(const RequestState&) = delete;
@@ -347,6 +358,7 @@ class RequestState {
   const sampling::SamplingParams& GetSamplingParams() const noexcept;
   double ArrivalTime() const noexcept;
   const std::string& CacheSalt() const noexcept;
+  int Priority() const noexcept;  // RequestQueue 的排序键之一
   absl::Span<const TokenId> Prompt() const noexcept;
   absl::Span<const TokenId> Output() const noexcept;
   absl::Span<const TokenId> AllTokenIds() const noexcept;
@@ -408,8 +420,10 @@ class TokenizerService {
       std::shared_ptr<Tokenizer>, std::size_t queue_limit);
 
   Status SubmitEncode(Prompt prompt,
-      std::function<void(StatusOr<std::vector<TokenId>>)> on_done);
-  EncodeAwaitable EncodeAsync(Prompt prompt, TaskPoster poster);
+      std::function<void(StatusOr<std::vector<TokenId>>)> on_done,
+      EncodeOptions options = {});
+  EncodeAwaitable EncodeAsync(Prompt prompt, TaskPoster poster,
+                              EncodeOptions options = {});
   StatusOr<std::string> Decode(std::span<const TokenId> ids, bool skip_special_tokens = true);
   StatusOr<StreamDetokenizer> CreateStreamDetokenizer();
   VocabInfo vocab_info() const;
@@ -429,6 +443,7 @@ class StreamDetokenizer {
 - `TaskPoster` 可从任意线程调用。它没有返回错误的通道，适配器必须保证可靠投递，执行器须保持运行直到所有终态任务执行完毕。底层若只接受可复制闭包，可在适配层用 `shared_ptr<Task>` 包装任务。测试可用 `TaskPoster poster = [](Task task) { task(); };` 内联执行。
 - `SubmitEncode` 返回非 OK 时不调用 `on_done`，返回 OK 后在分词线程上恰好调用一次。已受理的编码在停机期间也会回调，所以 `WaitStopped` 返回后不再有编码回调在途。
 - `EncodeAsync` 是 `SubmitEncode` 之上的协程封装，要求 `poster` 非空。拒绝时同步完成，受理后经 `poster` 恢复等待的协程。
+- `EncodeOptions` 只作用于 `TextPrompt`。`ChatPrompt` 渲染结果始终按 `add_special_tokens=false` 编码（模板自带特殊 token），`TokensPrompt` 不经过 `Encode`，仅对照词表做范围校验后直通。
 - `CreateStreamDetokenizer` 在调用线程上懒加载解码器，所以可能失败。解码器是每线程实例，在消费 token 的线程上创建，每个流式请求一个。使用流式解码器时，执行器须保证同一请求的回调固定在同一线程。
 - 分词失败按请求交付，服务本身没有终态错误，所以 `WaitStopped` 返回 `void`。
 
@@ -497,7 +512,7 @@ Status EngineLoop::StepOnce() {
 ```
 
 - 仅含 `finished_request_ids` 或 `preempted_request_ids` 的计划仍需交给模型执行器清理各 rank 的持久批次。使用 `plan.IsEmpty()` 判断，不能只检查 `plan.scheduled.empty()`。
-- 即使计划为空，也要在本轮交付取消等已产生的输出。`DispatchOutputs` 调用 `TakeOutputs`，逐条按 ID 查找回调，更新流式未确认数，再调用 `poster`。终态任务持有回调所需的上下文，投递后移除循环中的关联。
+- 即使计划为空，也要在本轮交付取消等已产生的输出。`DispatchOutputs` 调用 `Scheduler::TakeOutputs` 取回 `RequestOutput`，经 `OutputProcessor` 做请求级加工后逐条按 ID 查找回调，更新流式未确认数，调用 `poster`。终态任务持有回调所需的上下文，投递后移除循环中的关联。
 - `PublishStats` 在调度线程读取 `Scheduler::Stats()` 并发布快照。其他线程只读取快照和受保护的队列长度。
 
 #### 等待与退出
@@ -506,6 +521,25 @@ Status EngineLoop::StepOnce() {
 - `HasSchedulableRequests()` 为真时继续驱动下一步，包括清理模型状态。若运行槽全部被暂停请求占用且无需清理，等待队列非空也要休眠。KV 暂时不足且本步没有进展时，等待能改变资源状态的事件。单个请求即使独占整个 KV 池也无法执行时，应报告容量错误，避免无限等待。
 - 正常停机关闭入队入口，当前模型调用返回后，对仍在途的请求执行 `FinishAll(kAborted, UnavailableError(...))`。致命错误关闭入口并执行 `FinishAll(kError, status)`，随后在调度线程上触发一次故障钩子。`WaitStopped` 返回同一故障状态。
 - `EngineLoop::FinishAll` 处理尚未准入的请求，并调用 `Scheduler::FinishAll` 结束等待和运行中的请求。退出前执行 `DispatchOutputs` 和 `PublishStats`，保留已产生的终态，避免重复交付。
+
+### OutputProcessor
+
+`OutputProcessor` 是 `EngineLoop` 的输出加工组件，只由调度线程访问，对应 vLLM 的同名角色。它持有每个请求的输出状态——增量分词器（兼做 stop 字符串检查）和按需的 logprob 处理位置——对 `Scheduler::TakeOutputs` 产出的 `RequestOutput` 做投递前的加工。
+
+```cpp
+class OutputProcessor {
+ public:
+  void Admit(const RequestState& request);        // AddRequest 成功时建立状态
+  void Drop(RequestId id);                        // 终态投递后回收
+  // 加工一批待投递输出：stop 字符串、request_id 回填、logprob。
+  void Process(std::vector<RequestOutput>& outputs);
+};
+```
+
+- 输入态（`RequestState`）只管调度，输出态只管交付；`RequestOutput` 的装配（token 批次、计数、结束原因）仍归 `Scheduler`，`OutputProcessor` 只做依赖分词器或请求级状态的加工。
+- stop 字符串在 `OutputProcessor` 检查：命中时截断本批 token、改写为 `FinishReason::kStopped` 终态，并向 `Scheduler` 注册停止（与取消走同一条路径，但完成原因为 `kStopped`）。EOS、`stop_token_ids` 和长度上限是 token 级条件，仍在 `Scheduler` 内判断。
+- `request_id` 在这里回填，调度路径不需要携带这个字符串。
+- `Generate` 的 `on_text` 解码仍在调用线程上用调用方自己的 `StreamDetokenizer`；`OutputProcessor` 的 detokenizer 只为 stop 字符串服务，两者互不相干。
 
 ### Scheduler
 
@@ -555,7 +589,7 @@ class RequestQueue {
   explicit RequestQueue(std::size_t capacity);
   Status Push(RequestState&& request);         // 满时不移动，调用方仍可 Finish
   void PushFront(RequestState request);        // 已出队的请求放回队首，不受容量限制
-  StatusOr<RequestState> Pop();                // 取首个未暂停项，没有则返回 NotFound
+  StatusOr<RequestState> Pop();                // 按 (priority, 到达时间) 取首个未暂停项
   std::vector<RequestState> TakeCancelled();   // 取出已请求取消的项
   std::vector<RequestState> TakeAll();         // 取出全部，含暂停项
   bool HasUnpaused() const;
@@ -565,7 +599,7 @@ class RequestQueue {
 };
 ```
 
-`RequestQueue` 是调度线程独占的内部类型，不对外承诺。`Pop` 跳过暂停项并保持其余请求的相对顺序。暂停与否由 `Scheduler::RefreshPaused` 写在 `RequestState` 上，队列只读取标志。
+`RequestQueue` 是调度线程独占的内部类型，不对外承诺。`Pop` 跳过暂停项，先按 `Request::priority`（值小者优先）再按到达时间取项；priority 全部为 0 时退化为 FCFS。暂停与否由 `Scheduler::RefreshPaused` 写在 `RequestState` 上，队列只读取标志。
 
 ### StepExecutor
 
@@ -608,6 +642,7 @@ EngineLoop::StepExecutor execute =
 | `include/inferx/core/task_poster.h` | `Task` 和 `TaskPoster` |
 | `src/engine/engine.cc` | `Engine::Impl`、同步文本生成、受理和分词衔接 |
 | `src/engine/engine_loop.h`、`engine_loop.cc` | 提交队列、调度线程、`StepExecutor` 和输出交付 |
+| `src/engine/output_processor.h`、`output_processor.cc` | 请求级输出状态：stop 字符串检查、`request_id` 回填、logprob 加工 |
 | `src/engine/scheduler.*`、`request_state.*`、`request_queue.*` | 内部调度策略、请求运行状态和等待队列 |
 
 `SchedulerStats` 的值类型放在公共统计声明中，避免 `engine.h` 依赖内部调度器头文件。迁移内部头文件时同步更新测试和引擎内的引用。
@@ -674,7 +709,7 @@ Status Generate(Engine& engine, std::string prompt, std::ostream& out) {
 
 ### 聊天生成
 
-`ChatPrompt` 沿用分词服务的聊天模板和编码选项，也支持流式重载。
+`ChatPrompt` 沿用分词服务的聊天模板选项，渲染结果始终不添加特殊 token，也支持流式重载。
 
 ```cpp
 auto reply = engine.Generate(ChatPrompt{messages_json}, params);
@@ -688,7 +723,7 @@ std::cout << *reply << '\n';
 
 ```cpp
 auto submitted = engine.Submit(
-    Request::Generate(std::vector<TokenId>{42, 17}, params),
+    Request::Generate(TokensPrompt{{42, 17}}, params),
     Delivery{poster, [](RequestOutput output) {
       if (!output.error.ok()) return ReportError(output.error);
       ConsumeTokens(output.token_ids);
@@ -743,7 +778,10 @@ co_await response->WaitFinishedAndDrained();
 
 - `kPreempted` 状态和 `MarkWaiting`：并入 `Preempt`，被抢占的请求直接回到 waiting。
 - `Scheduler::PopFinished`、`AbortRequests`、`SetPaused` 和 `IsPaused`：由终态输出、`RequestHandle::Cancel` 和 `Scheduler::RefreshPaused` 取代。
-- 旧版 `Request` 的 `Priority`、`EosTokenId` 和 `StopReason` 暂不保留。将来需要时，优先级和 EOS 覆盖属于请求参数，具体停止原因属于输出。
+- 旧版 `Request` 的 `StopReason` 暂不保留，具体停止原因属于输出。`Priority` 和 `EosTokenId` 以 vLLM 语义回归：优先级和 EOS 覆盖都是请求参数（`Request::priority`、`Generation::eos_token_id`）。
 - `CompletionStream`、`EmbeddingStream`、`SessionFailurePhase`、`EngineCore` 和 `CommandQueue`：由 `Engine` 的请求入口、`EngineLoop` 内置的提交队列和 `on_output` 取代。
+- vLLM 的 EngineCore 进程隔离（ZMQ 边界）不引入：单进程内 `Delivery`/`TaskPoster`/`RequestHandle` 的内存交付契约更轻，且天然支持背压。
+- vLLM 的 async scheduling（第 N 步调度与第 N-1 步 GPU 执行 overlap）暂不引入，属于后续性能优化项而非结构差异。
+- `SamplingParams.n` 的并行采样 fan-out、LoRA、structured output 和多模态输入暂不引入。
 
 暂不单独提供协程版的生成入口。需要对接事件循环时使用 `Submit` 和 `TaskPoster`。

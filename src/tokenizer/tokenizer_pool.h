@@ -23,6 +23,11 @@ namespace inferx {
 struct EncodeJob {
   Prompt prompt;
 
+  /// \brief Encode options for text inputs. Chat prompts ignore
+  ///        add_special_tokens (the template supplies them); tokens
+  ///        prompts ignore the options entirely.
+  EncodeOptions options{};
+
   /// \brief Called exactly once, ON A POOL WORKER THREAD, with the prompt
   ///        token ids. Callers must marshal back to their own execution
   ///        context (EncodeAwaitable does).

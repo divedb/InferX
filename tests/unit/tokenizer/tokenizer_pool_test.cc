@@ -70,6 +70,50 @@ TEST(TokenizerPoolTest, ChatJobRendersTemplateWithoutSpecialTokens) {
   }
 }
 
+TEST(TokenizerPoolTest, TokensPromptPassesThroughWithoutEncoding) {
+  auto prompt = std::make_shared<FakeTokenizer>();
+  auto pool = TokenizerPool::CreateForTest({prompt}, 8);
+  ASSERT_TRUE(pool.ok()) << pool.status();
+
+  auto promise = MakePromise();
+  auto future = promise->get_future();
+  EncodeJob job;
+  job.prompt = TokensPrompt{{1, 200, 255}};
+  job.on_done = [promise](StatusOr<std::vector<TokenId>> result) {
+    promise->set_value(std::move(result));
+  };
+  const Status submitted = (*pool)->Submit(std::move(job));
+  if (!submitted.ok()) promise->set_value(submitted);
+  auto result = future.get();
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(*result, (std::vector<TokenId>{1, 200, 255}));
+  // No Encode call ran: the id path skips the tokenizer.
+  EXPECT_TRUE(prompt->observations().add_special.empty());
+}
+
+TEST(TokenizerPoolTest, TokensPromptRejectsOutOfRangeIds) {
+  auto prompt = std::make_shared<FakeTokenizer>();  // ids 0..255.
+  auto pool = TokenizerPool::CreateForTest({prompt}, 8);
+  ASSERT_TRUE(pool.ok()) << pool.status();
+
+  auto expect_rejected = [&](std::vector<TokenId> ids) {
+    auto promise = MakePromise();
+    auto future = promise->get_future();
+    EncodeJob job;
+    job.prompt = TokensPrompt{std::move(ids)};
+    job.on_done = [promise](StatusOr<std::vector<TokenId>> result) {
+      promise->set_value(std::move(result));
+    };
+    const Status submitted = (*pool)->Submit(std::move(job));
+    if (!submitted.ok()) promise->set_value(submitted);
+    EXPECT_EQ(future.get().status().code(),
+              absl::StatusCode::kInvalidArgument);
+  };
+  expect_rejected({-1});
+  expect_rejected({256});
+  expect_rejected({});
+}
+
 TEST(TokenizerPoolTest, QueueBoundRejectsAndShutdownDrainsAcceptedJobs) {
   using namespace std::chrono_literals;
   std::promise<void> started;

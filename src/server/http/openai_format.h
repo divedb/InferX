@@ -79,6 +79,9 @@ struct TextCompletionRpc {
 
 struct TokenizeRpc {
   Prompt prompt;
+  /// Applies to text inputs; chat prompts are always rendered and
+  /// encoded without added special tokens.
+  EncodeOptions encode_options{};
   std::string model;
 };
 
